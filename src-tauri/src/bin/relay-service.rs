@@ -14,7 +14,7 @@ fn main() {
         if let Some(sid) = args.get(2) {
             if let Err(error) = windows::install(sid) { windows::show_error(&error); }
         }
-    } else if let Err(error) = windows_service::service_dispatcher::start("RelayTunnel", windows::ffi_service_main) { windows::show_error(&error.to_string()); }
+    } else if let Err(error) = windows::dispatch() { windows::show_error(&error.to_string()); }
 }
 
 #[cfg(windows)]
@@ -24,6 +24,9 @@ mod windows {
     use tokio::sync::{Mutex, watch};
     use windows_service::{define_windows_service, service::*, service_control_handler::{self, ServiceControlHandlerResult}, service_manager::*};
     define_windows_service!(ffi_service_main, service_main);
+    pub fn dispatch() -> Result<(), windows_service::Error> {
+        windows_service::service_dispatcher::start("RelayTunnel", ffi_service_main)
+    }
     pub fn show_error(message: &str) {
         let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
         let title: Vec<u16> = "Relay".encode_utf16().chain(Some(0)).collect();
