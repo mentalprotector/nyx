@@ -1,0 +1,184 @@
+use crate::{config, model::*};
+use serde_json::{json, Value};
+use std::{path::PathBuf, process::Stdio, time::{Duration, Instant}};
+use tokio::{process::{Child, Command}, time::{sleep, timeout}};
+
+pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+fn port() -> Result<u16, String> {
+    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| "Нет свободного порта".into())
+}
+pub fn command(path: &std::path::Path) -> Command {
+    let mut c = Command::new(path);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)] c.creation_flags(0x08000000);
+    c
+}
+pub struct Engine {
+    pub status: Status,
+    core: PathBuf, directory: PathBuf, child: Option<Child>, plan: Option<Plan>,
+    client: reqwest::Client, api: u16, secret: String, wanted: bool,
+    failures: u32, retry_at: u64, health_failures: u32, fallback_offset: usize,
+    owns_tun: bool,
+    #[cfg(windows)] job: Option<WinJob>,
+}
+impl Engine {
+    pub fn new(core: PathBuf, directory: PathBuf) -> Result<Self, String> {
+        let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(5)).build().map_err(|_| "Ошибка HTTP-клиента")?;
+        Ok(Self { core, directory, child: None, plan: None, client, api: 0, secret: String::new(), wanted: false, failures: 0, retry_at: 0, health_failures: 0, fallback_offset: 0, owns_tun: false, #[cfg(windows)] job: None, status: Status { phase: "disconnected".into(), service_ready: true, ..Status::default() } })
+    }
+    async fn api_get(&self, path: &str) -> Result<Value, String> {
+        self.client.get(format!("http://127.0.0.1:{}{path}", self.api)).bearer_auth(&self.secret).send().await.map_err(|_| "Ядро не отвечает")?.error_for_status().map_err(|_| "Ошибка API ядра")?.json().await.map_err(|_| "Ошибка ответа ядра".into())
+    }
+    async fn select(&self, id: &str) -> Result<(), String> {
+        self.client.put(format!("http://127.0.0.1:{}/proxies/proxy", self.api)).bearer_auth(&self.secret).json(&json!({"name": id})).send().await.map_err(|_| "Ошибка выбора сервера")?.error_for_status().map_err(|_| "Сервер не выбран")?;
+        Ok(())
+    }
+    async fn delay(&self, id: &str) -> Result<u64, String> {
+        let result: Value = self.client.get(format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api)).bearer_auth(&self.secret).query(&[("url", PROBE_URL), ("timeout", "3500")]).send().await.map_err(|_| "Сервер не отвечает")?.error_for_status().map_err(|_| "Нет доступа через сервер")?.json().await.map_err(|_| "Ошибка проверки сервера")?;
+        result["delay"].as_u64().ok_or("Нет доступа через сервер".into())
+    }
+    pub async fn connect(&mut self, plan: Plan) -> Result<Status, String> {
+        config::generate(&plan, 1, "validate", None)?;
+        if !self.core.is_file() { return Err("Не найден sing-box.exe".into()); }
+        self.stop_child().await;
+        self.plan = Some(plan);
+        self.wanted = true;
+        self.failures = 0;
+        self.fallback_offset = 0;
+        let result = self.start(None).await;
+        if let Err(ref e) = result { self.stop_child().await; self.retry(e.clone()); }
+        result.map(|_| self.status.clone())
+    }
+    async fn start(&mut self, socks: Option<u16>) -> Result<(), String> {
+        self.status.phase = "connecting".into(); self.status.error = None;
+        self.api = port()?; self.secret = uuid::Uuid::new_v4().to_string();
+        let config = config::generate(self.plan.as_ref().ok_or("Нет конфигурации")?, self.api, &self.secret, socks)?;
+        tokio::fs::create_dir_all(&self.directory).await.map_err(|_| "Не удалось создать каталог ядра")?;
+        let path = self.directory.join("session.json");
+        tokio::fs::write(&path, serde_json::to_vec(&config).unwrap()).await.map_err(|_| "Не удалось записать конфигурацию")?;
+        self.child = Some(command(&self.core).arg("run").arg("-c").arg(&path).current_dir(&self.directory).spawn().map_err(|_| "Не удалось запустить sing-box")?);
+        self.owns_tun = socks.is_none();
+        #[cfg(windows)] { self.job = Some(WinJob::attach(self.child.as_ref().unwrap().raw_handle().ok_or("Нет дескриптора ядра")?)?); }
+        let readiness = timeout(Duration::from_secs(8), async {
+            loop {
+                if self.child.as_mut().unwrap().try_wait().map_err(|_| "Ошибка процесса ядра")?.is_some() { return Err("Ядро завершилось. Проверьте совместимость конфигурации и версию sing-box".to_string()); }
+                if self.api_get("/version").await.is_ok() { return Ok(()); }
+                sleep(Duration::from_millis(120)).await;
+            }
+        }).await.map_err(|_| "Ядро не запустилось за 8 секунд".to_string()).and_then(|r| r);
+        if let Err(error) = readiness { self.stop_child().await; return Err(error); }
+        let current = self.api_get("/proxies/proxy").await?;
+        self.status.server = current["now"].as_str().map(str::to_owned);
+        if socks.is_none() {
+            let id = self.status.server.clone().ok_or("Не выбран сервер")?;
+            if self.delay(&id).await.is_err() {
+                if self.plan.as_ref().unwrap().settings.selected != "auto" || !self.failover().await { self.stop_child().await; return Err("Нет доступа через выбранный сервер".into()); }
+            }
+        }
+        self.status.phase = "connected".into(); self.status.error = None; self.status.retry_in = 0;
+        self.health_failures = 0;
+        Ok(())
+    }
+    async fn failover(&mut self) -> bool {
+        let mut candidates = self.plan.as_ref().unwrap().servers.clone();
+        candidates.sort_by_key(|s| (s.available == Some(false), s.latency_ms.unwrap_or(u64::MAX)));
+        let current = self.status.server.clone();
+        candidates.retain(|s| Some(&s.id) != current.as_ref());
+        if candidates.is_empty() { return false; }
+        let count = candidates.len();
+        candidates.rotate_left(self.fallback_offset % count);
+        self.fallback_offset = (self.fallback_offset + 5) % count;
+        for server in candidates.into_iter().take(5) {
+            if self.delay(&server.id).await.is_ok() && self.select(&server.id).await.is_ok() { self.status.server = Some(server.id); return true; }
+        }
+        false
+    }
+    fn retry(&mut self, error: String) {
+        self.failures = (self.failures + 1).min(6);
+        let seconds = (1u64 << self.failures).min(60);
+        self.retry_at = now() + seconds;
+        self.status.phase = "reconnecting".into(); self.status.error = Some(error); self.status.retry_in = seconds;
+    }
+    pub async fn tick(&mut self) {
+        if !self.wanted { return; }
+        if self.child.is_none() {
+            self.status.retry_in = self.retry_at.saturating_sub(now());
+            if now() >= self.retry_at {
+                if let Err(error) = self.start(None).await { self.stop_child().await; self.retry(error); }
+            }
+            return;
+        }
+        let exited = self.child.as_mut().unwrap().try_wait().map(|s| s.is_some()).unwrap_or(true);
+        if exited { self.stop_child().await; self.retry("Ядро завершилось".into()); return; }
+        let good = match self.status.server.clone() { Some(id) => self.delay(&id).await.is_ok(), None => false };
+        if good { self.health_failures = 0; self.failures = 0; self.status.phase = "connected".into(); self.status.error = None; return; }
+        self.health_failures += 1;
+        if self.health_failures < 2 { return; }
+        self.status.phase = "reconnecting".into();
+        if self.plan.as_ref().unwrap().settings.selected == "auto" && self.failover().await { self.health_failures = 0; self.status.phase = "connected".into(); return; }
+        self.stop_child().await; self.retry("Соединение потеряно".into());
+    }
+    async fn stop_child(&mut self) {
+        if let Some(mut child) = self.child.take() { let _ = child.kill().await; let _ = child.wait().await; }
+        #[cfg(windows)] { self.job = None; }
+        if self.owns_tun { cleanup_tun().await; self.owns_tun = false; }
+        let _ = tokio::fs::remove_file(self.directory.join("session.json")).await;
+    }
+    pub async fn disconnect(&mut self) {
+        self.wanted = false;
+        self.stop_child().await;
+        self.status = Status { phase: "disconnected".into(), service_ready: true, ..Status::default() };
+    }
+}
+pub async fn cleanup_tun() {
+    #[cfg(windows)] {
+        let script = "$a = Get-NetAdapter -Name 'Relay' -ErrorAction SilentlyContinue; if ($a) { $ip = Get-NetIPAddress -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq '172.29.0.1' -or $_.IPAddress -eq 'fdfe:dcba:9876::1' }; if ($ip) { Get-NetRoute -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue; Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction SilentlyContinue } }";
+        let _ = timeout(Duration::from_secs(8), command(std::path::Path::new("powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", script]).status()).await;
+    }
+}
+#[cfg(windows)]
+struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+unsafe impl Send for WinJob {}
+#[cfg(windows)]
+unsafe impl Sync for WinJob {}
+#[cfg(windows)]
+impl WinJob {
+    fn attach(process: std::os::windows::io::RawHandle) -> Result<Self, String> {
+        use windows_sys::Win32::System::JobObjects::*;
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() { return Err("Не удалось создать группу процессов ядра".into()); }
+        let job = Self(handle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe { SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits as *const _ as *const _, std::mem::size_of_val(&limits) as u32) != 0 && AssignProcessToJobObject(handle, process) != 0 };
+        if !ok { return Err("Не удалось защитить процесс ядра от зависания".into()); }
+        Ok(job)
+    }
+}
+#[cfg(windows)]
+impl Drop for WinJob { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: bool) -> Result<(u64, Option<f64>), String> {
+    let socks = port()?;
+    let id = server.id.clone();
+    let mut engine = Engine::new(core, directory.clone())?;
+    engine.plan = Some(Plan { servers: vec![server], rules: vec![], settings: Settings { selected: id.clone(), ..Settings::default() } });
+    let result = async {
+        engine.start(Some(socks)).await?;
+        let latency = engine.delay(&id).await?;
+        let speed_value = if speed { async {
+            let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks}")).map_err(|_| "Ошибка прокси")?).timeout(Duration::from_secs(25)).build().map_err(|_| "Ошибка HTTP-клиента")?;
+            let start = Instant::now();
+            let mut response = client.get("https://speed.cloudflare.com/__down?bytes=10000000").send().await.map_err(|_| "Ошибка измерения скорости")?.error_for_status().map_err(|_| "Сервис измерения скорости недоступен")?;
+            let mut count = 0usize;
+            while let Some(chunk) = response.chunk().await.map_err(|_| "Загрузка прервана")? { count += chunk.len(); if count > 10_500_000 { return Err("Неверный размер ответа".into()); } }
+            if count < 9_000_000 { return Err("Неполная загрузка".into()); }
+            Ok::<f64, String>(count as f64 * 8.0 / start.elapsed().as_secs_f64() / 1_000_000.0)
+        }.await.ok()
+        } else { None };
+        Ok((latency, speed_value))
+    }.await;
+    engine.disconnect().await;
+    let _ = tokio::fs::remove_dir_all(directory).await;
+    result
+}

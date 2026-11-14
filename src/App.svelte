@@ -1,0 +1,161 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import Icon from './Icon.svelte';
+  type Settings = { auto_connect: boolean; auto_start: boolean; selected: string; route_mode: string; refresh_hours: number };
+  type Server = { id: string; subscription_id: string; name: string; protocol: string; latency_ms: number | null; speed_mbps: number | null; available: boolean | null };
+  type Subscription = { id: string; name: string; count: number; updated_at: number };
+  type Rule = { id: string; kind: string; value: string; action: string };
+  type Snapshot = { subscriptions: Subscription[]; servers: Server[]; rules: Rule[]; settings: Settings; pending: boolean; testing: boolean };
+  type Status = { phase: string; server: string | null; error: string | null; service_ready: boolean; retry_in: number };
+  const defaults: Settings = { auto_start: false, auto_connect: false, selected: 'auto', route_mode: 'all', refresh_hours: 12 };
+  let data: Snapshot = { subscriptions: [], servers: [], rules: [], settings: defaults, pending: false, testing: false };
+  let status: Status = { phase: 'disconnected', server: null, error: null, service_ready: false, retry_in: 0 };
+  let ready = false, busy = '', notice = '', noticeError = false, page = 'servers', query = '', filter = '', settingsDirty = false;
+  let settings = { ...defaults }, logs: [number, string][] = [];
+  let modal: HTMLDialogElement, modalKind = '', modalId = '', modalName = '', modalUrl = '', modalValue = '', ruleKind = 'domain', ruleAction = 'direct';
+  const pages = [{ id: 'servers', name: 'Серверы' }, { id: 'subscriptions', name: 'Подписки' }, { id: 'rules', name: 'Правила' }, { id: 'settings', name: 'Настройки' }, { id: 'logs', name: 'Журнал' }];
+  const phases: Record<string, string> = { disconnected: 'Отключено', connecting: 'Подключение', connected: 'Подключено', reconnecting: 'Переподключение', error: 'Ошибка' };
+  $: active = ['connected', 'connecting', 'reconnecting'].includes(status.phase);
+  $: visible = data.servers.filter(s => (!filter || s.subscription_id === filter) && s.name.toLowerCase().includes(query.toLowerCase()));
+  $: currentName = data.servers.find(s => s.id === status.server)?.name || '';
+  function message(text: string, error = false) { notice = text; noticeError = error; }
+  async function reload() { data = await invoke<Snapshot>('snapshot'); if (!settingsDirty) settings = { ...data.settings }; }
+  async function perform(key: string, action: () => Promise<void>) {
+    if (busy) return;
+    busy = key; notice = '';
+    try { await action(); return true; } catch (error) { message(String(error), true); return false; } finally { busy = ''; }
+  }
+  async function connect() {
+    await perform('connection', async () => {
+      const previous = status;
+      status = { ...status, phase: active ? 'disconnected' : 'connecting', error: null };
+      try { status = await invoke<Status>('set_connection', { enabled: !['connected', 'connecting', 'reconnecting'].includes(previous.phase) }); await reload(); }
+      catch (error) { status = previous; throw error; }
+    });
+  }
+  async function choose(id: string) {
+    await perform('selection', async () => { await invoke('save_settings', { settings: { ...data.settings, selected: id } }); await reload(); });
+  }
+  function open(kind: string, id = '', name = '', value = '') {
+    modalKind = kind; modalId = id; modalName = name; modalUrl = ''; modalValue = value;
+    ruleKind = 'domain'; ruleAction = 'direct';
+    if (kind === 'rule' && id) { const r = data.rules.find(r => r.id === id)!; ruleKind = r.kind; ruleAction = r.action; modalValue = r.value; }
+    modal.showModal();
+  }
+  async function submitModal(event: SubmitEvent) {
+    event.preventDefault();
+    const ok = await perform('modal', async () => {
+      if (modalKind === 'subscription') {
+        const skipped = await invoke<number>('add_subscription', { name: modalName, url: modalUrl });
+        if (skipped) message(`Пропущено серверов: ${skipped}`, true);
+      } else if (modalKind === 'rename') { await invoke('edit_subscription', { id: modalId, name: modalName, remove: false }); }
+      else if (modalKind === 'delete-subscription') { await invoke('edit_subscription', { id: modalId, name: null, remove: true }); if (filter === modalId) filter = ''; }
+      else if (modalKind === 'rule') {
+        const rule = { id: modalId || crypto.randomUUID(), kind: ruleKind, value: modalValue.trim(), action: ruleAction };
+        const rules = modalId ? data.rules.map(r => r.id === modalId ? rule : r) : [...data.rules, rule];
+        await invoke('save_rules', { rules });
+      }
+      await reload();
+    });
+    if (ok) modal.close();
+  }
+  async function update(id: string) { await perform(id, async () => { const skipped = await invoke<number>('update_subscription', { id }); await reload(); if (skipped) message(`Пропущено серверов: ${skipped}`, true); }); }
+  async function changeRules(rules: Rule[]) { await perform('rules', async () => { await invoke('save_rules', { rules }); await reload(); }); }
+  function moveRule(index: number, direction: number) { const rules = [...data.rules]; [rules[index], rules[index + direction]] = [rules[index + direction], rules[index]]; void changeRules(rules); }
+  async function test(ids: string[], speed = false) {
+    if (data.testing) return;
+    data.testing = true;
+    try { await invoke('test_servers', { ids, speed }); await reload(); }
+    catch (error) { message(String(error), true); } finally { data.testing = false; }
+  }
+  async function navigate(id: string) { page = id; if (id === 'logs') { try { logs = await invoke('get_logs'); } catch (e) { message(String(e), true); } } }
+  function date(value: number) { return new Date(value * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); }
+  onMount(() => {
+    const cleanup: UnlistenFn[] = []; let closed = false;
+    const addListener = async <T,>(name: string, callback: (payload: T) => void) => {
+      const fn = await listen<T>(name, event => callback(event.payload)); if (closed) fn(); else cleanup.push(fn);
+    };
+    void (async () => {
+      try {
+        await addListener<Status>('status', value => { if (busy !== 'connection') status = value; });
+        await addListener('data-changed', () => { void reload().catch(e => message(String(e), true)); });
+        await addListener<string>('operation-error', value => message(value, true));
+        await reload(); ready = true;
+      } catch (error) { message(String(error), true); }
+    })();
+    return () => { closed = true; cleanup.forEach(fn => fn()); };
+  });
+</script>
+
+<div class="shell">
+  <aside>
+    <div class="brand"><span class="brand-icon"><Icon name="power" size={21}/></span>Relay</div>
+    <nav aria-label="Разделы">
+      {#each pages as item}<button class:chosen={page === item.id} onclick={() => navigate(item.id)}><Icon name={item.id}/><span>{item.name}</span>{#if item.id === 'subscriptions' && data.subscriptions.length}<small>{data.subscriptions.length}</small>{/if}</button>{/each}
+    </nav>
+    <div class="sidebar-bottom"><span class="dot" class:online={status.phase === 'connected'} class:waiting={status.phase === 'connecting' || status.phase === 'reconnecting'}></span><span>{phases[status.phase] || 'Отключено'}</span></div>
+  </aside>
+  <main>
+    <header>
+      <div class="connection-info"><div class="eyebrow">{phases[status.phase] || 'Отключено'}{status.retry_in ? ` · ${status.retry_in} с` : ''}</div><div class="connection-name">{status.phase === 'connected' ? currentName || 'VPN' : 'Relay'}</div></div>
+      <div class="connection-controls">
+        <select aria-label="Сервер" value={data.settings.selected} onchange={e => choose(e.currentTarget.value)} disabled={!ready || !!busy}>
+          <option value="auto">Автовыбор</option>{#each data.subscriptions as sub}<optgroup label={sub.name}>{#each data.servers.filter(s => s.subscription_id === sub.id) as server}<option value={server.id}>{server.name}</option>{/each}</optgroup>{/each}
+        </select>
+        <button class="power" class:enabled={active} disabled={!ready || !!busy || !data.servers.length || !status.service_ready} onclick={connect} aria-label={active ? 'Отключить' : 'Подключить'} title={active ? 'Отключить' : 'Подключить'}><Icon name="power" size={23}/></button>
+      </div>
+    </header>
+    <div class="content">
+      {#if notice}<div class="notice" class:error={noticeError} role={noticeError ? 'alert' : 'status'}><span>{notice}</span><button class="icon-button" aria-label="Закрыть" onclick={() => notice = ''}><Icon name="close" size={15}/></button></div>{/if}
+      {#if status.error && status.error !== notice}<div class="notice error" role="status">{status.error}</div>{/if}
+      {#if ready && !status.service_ready}<div class="service-row"><span>Служба не установлена или остановлена</span><button disabled={!!busy} onclick={() => perform('install', async () => { await invoke('install_service'); message('Ожидание службы'); })}>Установить службу</button></div>{/if}
+      {#if data.pending && active}<div class="service-row"><span>Есть неприменённые изменения</span><button disabled={!!busy} onclick={() => perform('apply', async () => { status = await invoke('set_connection', { enabled: true }); await reload(); })}>Применить</button></div>{/if}
+      <div class="page-title"><h1>{pages.find(p => p.id === page)?.name}</h1>{#if page === 'servers'}<span class="count">{visible.length}</span>{/if}
+        <div class="title-actions">
+          {#if page === 'subscriptions'}<button class="primary" disabled={!!busy} onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить</button>{/if}
+          {#if page === 'rules'}<button class="primary" disabled={!!busy} onclick={() => open('rule')}><Icon name="plus" size={16}/>Добавить</button>{/if}
+          {#if page === 'logs'}<button onclick={() => perform('logs', async () => { logs = await invoke('get_logs'); })}><Icon name="refresh" size={16}/>Обновить</button>{/if}
+        </div>
+      </div>
+      {#if page === 'servers'}
+        <div class="toolbar"><input class="search" aria-label="Поиск серверов" placeholder="Поиск" bind:value={query}/><select aria-label="Подписка" bind:value={filter}><option value="">Все подписки</option>{#each data.subscriptions as sub}<option value={sub.id}>{sub.name}</option>{/each}</select><button disabled={!visible.length || data.testing} onclick={() => test(visible.map(s => s.id))}><Icon name="test" size={16}/>{data.testing ? 'Проверка…' : 'Проверить'}</button></div>
+        {#if !data.servers.length}<div class="empty"><button onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить подписку</button></div>{:else}
+        <div class="table-wrap"><table><thead><tr><th>Сервер</th><th>Протокол</th><th class="numeric">Задержка</th><th class="numeric">Мбит/с</th><th></th></tr></thead><tbody>
+          {#each visible as server}<tr class:selected={data.settings.selected === server.id}>
+            <td><button class="server-name" onclick={() => choose(server.id)} disabled={!!busy}><span class="dot" class:online={server.available === true} class:offline={server.available === false}></span><span>{server.name}</span>{#if status.server === server.id && active}<Icon name="check" size={14}/>{/if}</button></td>
+            <td><span class="protocol">{server.protocol === 'vless' ? 'VLESS' : 'HY2'}</span></td><td class="numeric">{server.latency_ms !== null ? `${server.latency_ms} мс` : server.available === false ? 'Недоступен' : '—'}</td><td class="numeric">{server.speed_mbps?.toFixed(1) || '—'}</td>
+            <td><div class="row-actions"><button class="icon-button" aria-label={`Проверить ${server.name}`} title="Проверить" disabled={data.testing} onclick={() => test([server.id])}><Icon name="test" size={16}/></button><button class="icon-button" aria-label={`Измерить скорость ${server.name}, загрузка 10 МБ`} title="Скорость · 10 МБ" disabled={data.testing} onclick={() => test([server.id], true)}><Icon name="speed" size={16}/></button></div></td>
+          </tr>{/each}
+        </tbody></table></div>{/if}
+      {:else if page === 'subscriptions'}
+        <div class="subscription-list">{#each data.subscriptions as sub}<div class="subscription-row"><div><strong>{sub.name}</strong><div class="metadata">{sub.count} серверов <span>·</span> {date(sub.updated_at)}</div></div><div class="row-actions"><button class="icon-button" title="Обновить" aria-label={`Обновить ${sub.name}`} disabled={!!busy} onclick={() => update(sub.id)}><Icon name="refresh"/></button><button class="icon-button" title="Переименовать" aria-label={`Переименовать ${sub.name}`} disabled={!!busy} onclick={() => open('rename', sub.id, sub.name)}><Icon name="edit"/></button><button class="icon-button danger" title="Удалить" aria-label={`Удалить ${sub.name}`} disabled={!!busy} onclick={() => open('delete-subscription', sub.id, sub.name)}><Icon name="trash"/></button></div></div>{/each}</div>
+      {:else if page === 'rules'}
+        <div class="mode-row"><span>По умолчанию</span><select aria-label="Маршрутизация по умолчанию" value={data.settings.route_mode} disabled={!!busy} onchange={e => perform('mode', async () => { await invoke('save_settings', { settings: { ...data.settings, route_mode: e.currentTarget.value } }); await reload(); })}><option value="all">Через VPN</option><option value="selected">Напрямую</option></select></div>
+        <div class="rule-list">{#each data.rules as rule, i}<div class="rule-row"><span class="rule-index">{i + 1}</span><div class="rule-main"><span class="rule-value">{rule.value}</span><small>{rule.kind === 'domain' ? 'Домен' : rule.kind === 'ip' ? 'IP / подсеть' : 'Приложение'}</small></div><span class="rule-action" class:blocked={rule.action === 'block'}>{rule.action === 'direct' ? 'Напрямую' : rule.action === 'proxy' ? 'VPN' : 'Блокировать'}</span><div class="row-actions"><button class="icon-button" aria-label="Выше" disabled={i === 0 || !!busy} onclick={() => moveRule(i, -1)}><Icon name="up" size={15}/></button><button class="icon-button" aria-label="Ниже" disabled={i === data.rules.length - 1 || !!busy} onclick={() => moveRule(i, 1)}><Icon name="down" size={15}/></button><button class="icon-button" aria-label="Изменить правило" disabled={!!busy} onclick={() => open('rule', rule.id)}><Icon name="edit" size={15}/></button><button class="icon-button danger" aria-label="Удалить правило" disabled={!!busy} onclick={() => changeRules(data.rules.filter(r => r.id !== rule.id))}><Icon name="trash" size={15}/></button></div></div>{/each}</div>
+      {:else if page === 'settings'}
+        <form class="settings" onsubmit={event => { event.preventDefault(); void perform('settings', async () => { await invoke('save_settings', { settings }); settingsDirty = false; await reload(); }); }}>
+          <label class="setting-row"><span>Запускать с Windows</span><input type="checkbox" class="switch" bind:checked={settings.auto_start} onchange={() => settingsDirty = true}/></label>
+          <label class="setting-row"><span>Подключаться при запуске</span><input type="checkbox" class="switch" bind:checked={settings.auto_connect} onchange={() => settingsDirty = true}/></label>
+          <label class="setting-row"><span>Обновление подписок, ч</span><input type="number" min="1" max="168" required bind:value={settings.refresh_hours} oninput={() => settingsDirty = true}/></label>
+          <div class="setting-row"><span>При потере VPN</span><span class="muted">Восстанавливать подключение</span></div>
+          <div class="setting-row"><span>При остановке VPN</span><span class="muted">Прямой интернет</span></div>
+          <div class="form-footer"><button class="primary" type="submit" disabled={!settingsDirty || !!busy}>Сохранить</button></div>
+        </form>
+      {:else if page === 'logs'}
+        <div class="log-list">{#each [...logs].reverse() as entry}<div class="log-row"><time>{date(entry[0])}</time><span>{entry[1]}</span></div>{/each}</div>
+      {/if}
+    </div>
+  </main>
+</div>
+<dialog bind:this={modal} onclose={() => modalKind = ''}>
+  <form onsubmit={submitModal}>
+    <div class="dialog-title"><h2>{modalKind === 'subscription' ? 'Добавить подписку' : modalKind === 'rename' ? 'Переименовать' : modalKind === 'delete-subscription' ? 'Удалить подписку?' : modalId ? 'Изменить правило' : 'Добавить правило'}</h2><button type="button" class="icon-button" aria-label="Закрыть" disabled={!!busy} onclick={() => modal.close()}><Icon name="close"/></button></div>
+    {#if modalKind === 'subscription' || modalKind === 'rename'}<label>Название<input bind:value={modalName} maxlength="120" required autofocus/></label>{/if}
+    {#if modalKind === 'subscription'}<label>URL<input type="url" bind:value={modalUrl} required autocomplete="off" spellcheck="false"/></label>{/if}
+    {#if modalKind === 'delete-subscription'}<p class="delete-name">{modalName}</p>{/if}
+    {#if modalKind === 'rule'}<label>Тип<select bind:value={ruleKind}><option value="domain">Домен</option><option value="ip">IP / подсеть</option><option value="process">Приложение</option></select></label><label>{ruleKind === 'process' ? 'Путь к .exe' : ruleKind === 'domain' ? 'Домен' : 'IP / подсеть'}<input bind:value={modalValue} required autocomplete="off" spellcheck="false"/></label><label>Действие<select bind:value={ruleAction}><option value="direct">Напрямую</option><option value="proxy">Через VPN</option><option value="block">Блокировать</option></select></label>{/if}
+    <div class="dialog-footer"><button type="button" disabled={!!busy} onclick={() => modal.close()}>Отмена</button><button class:destructive={modalKind === 'delete-subscription'} class="primary" type="submit" disabled={!!busy}>{busy === 'modal' ? 'Сохранение…' : modalKind === 'delete-subscription' ? 'Удалить' : 'Сохранить'}</button></div>
+  </form>
+</dialog>

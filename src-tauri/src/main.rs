@@ -1,0 +1,293 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod config; mod engine; mod ipc; mod model; mod platform; mod store; mod subscription;
+use model::*;
+use serde_json::{json, Value};
+use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use tauri::{Emitter, Manager};
+use tokio::sync::Mutex;
+
+struct AppState {
+    data: Mutex<Data>, path: PathBuf, resources: PathBuf,
+    logs: Mutex<Vec<(u64, String)>>, pending: AtomicBool, operation: Mutex<()>,
+    testing: AtomicBool, quitting: AtomicBool,
+}
+impl AppState {
+    async fn commit(&self, next: Data) -> Result<(), String> {
+        store::save(&self.path, &next)?;
+        *self.data.lock().await = next;
+        self.pending.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    async fn log(&self, message: String) {
+        let mut logs = self.logs.lock().await;
+        logs.push((now(), message));
+        if logs.len() > 100 { logs.remove(0); }
+    }
+}
+fn resources(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let root = app.path().resource_dir().map_err(|_| "Не найден каталог приложения")?;
+    let bundled = root.join("resources");
+    if bundled.join("sing-box.exe").exists() { return Ok(bundled); }
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+    Ok(dev)
+}
+#[tauri::command]
+async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let d = state.data.lock().await;
+    let subscriptions: Vec<Value> = d.subscriptions.iter().map(|s| json!({"id": s.id, "name": s.name, "updated_at": s.updated_at, "count": d.servers.iter().filter(|server| server.subscription_id == s.id).count()})).collect();
+    let servers: Vec<Value> = d.servers.iter().map(|s| json!({"id": s.id, "subscription_id": s.subscription_id, "name": s.name, "protocol": s.protocol, "latency_ms": s.latency_ms, "speed_mbps": s.speed_mbps, "available": s.available})).collect();
+    Ok(json!({"subscriptions": subscriptions, "servers": servers, "rules": d.rules, "settings": d.settings, "pending": state.pending.load(Ordering::Relaxed), "testing": state.testing.load(Ordering::Relaxed)}))
+}
+async fn refresh(state: &AppState, id: String) -> Result<usize, String> {
+    let current = state.data.lock().await.subscriptions.iter().find(|s| s.id == id).cloned().ok_or("Подписка не найдена")?;
+    let (mut incoming, skipped) = subscription::fetch(&current.url, &id).await?;
+    let _guard = state.operation.lock().await;
+    let mut next = state.data.lock().await.clone();
+    let sub = next.subscriptions.iter_mut().find(|s| s.id == id).ok_or("Подписка удалена")?;
+    sub.updated_at = now();
+    for server in &mut incoming {
+        if let Some(old) = next.servers.iter().find(|s| s.id == server.id) { server.latency_ms = old.latency_ms; server.speed_mbps = old.speed_mbps; server.available = old.available; }
+    }
+    next.servers.retain(|s| s.subscription_id != id); next.servers.extend(incoming);
+    if next.settings.selected != "auto" && !next.servers.iter().any(|s| s.id == next.settings.selected) { next.settings.selected = "auto".into(); }
+    state.commit(next).await?;
+    state.log(format!("Подписка обновлена; пропущено серверов: {skipped}")).await;
+    Ok(skipped)
+}
+#[tauri::command]
+async fn add_subscription(state: tauri::State<'_, AppState>, name: String, url: String) -> Result<usize, String> {
+    let name = name.trim(); let url = url.trim();
+    if name.is_empty() || name.len() > 120 { return Err("Введите название подписки".into()); }
+    let id = uuid::Uuid::new_v4().to_string();
+    let (servers, skipped) = subscription::fetch(url, &id).await?;
+    let _guard = state.operation.lock().await;
+    let mut next = state.data.lock().await.clone();
+    if next.subscriptions.iter().any(|s| s.url == url) { return Err("Подписка уже добавлена".into()); }
+    next.subscriptions.push(Subscription { id, name: name.into(), url: url.into(), updated_at: now() });
+    next.servers.extend(servers); state.commit(next).await?;
+    state.log(format!("Подписка добавлена; пропущено серверов: {skipped}")).await;
+    Ok(skipped)
+}
+#[tauri::command]
+async fn update_subscription(state: tauri::State<'_, AppState>, id: String) -> Result<usize, String> { refresh(&state, id).await }
+#[tauri::command]
+async fn edit_subscription(state: tauri::State<'_, AppState>, id: String, name: Option<String>, remove: bool) -> Result<(), String> {
+    let _guard = state.operation.lock().await;
+    let mut next = state.data.lock().await.clone();
+    if remove {
+        next.subscriptions.retain(|s| s.id != id); next.servers.retain(|s| s.subscription_id != id);
+        if !next.servers.iter().any(|s| s.id == next.settings.selected) { next.settings.selected = "auto".into(); }
+    } else {
+        let name = name.unwrap_or_default(); let name = name.trim();
+        if name.is_empty() || name.len() > 120 { return Err("Введите название".into()); }
+        next.subscriptions.iter_mut().find(|s| s.id == id).ok_or("Подписка не найдена")?.name = name.into();
+    }
+    state.commit(next).await
+}
+#[tauri::command]
+async fn save_rules(state: tauri::State<'_, AppState>, rules: Vec<Rule>) -> Result<(), String> {
+    if rules.len() > 2000 { return Err("Слишком много правил".into()); }
+    for rule in &rules { validate_rule(rule)?; }
+    let _guard = state.operation.lock().await;
+    let mut next = state.data.lock().await.clone(); next.rules = rules; state.commit(next).await
+}
+#[tauri::command]
+async fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) -> Result<(), String> {
+    if !["all", "selected"].contains(&settings.route_mode.as_str()) || !(1..=168).contains(&settings.refresh_hours) { return Err("Некорректные настройки".into()); }
+    let _guard = state.operation.lock().await;
+    let mut next = state.data.lock().await.clone();
+    if settings.selected != "auto" && !next.servers.iter().any(|s| s.id == settings.selected) { return Err("Сервер не найден".into()); }
+    let changed_start = settings.auto_start != next.settings.auto_start;
+    if changed_start { platform::autostart(settings.auto_start)?; }
+    let previous = next.settings.auto_start;
+    next.settings = settings;
+    if let Err(error) = state.commit(next).await { if changed_start { let _ = platform::autostart(previous); } return Err(error); }
+    Ok(())
+}
+fn icon(phase: &str) -> tauri::image::Image<'static> {
+    let color = match phase { "connected" => [48, 190, 134], "connecting" | "reconnecting" => [238, 177, 67], "error" => [232, 86, 86], _ => [139, 145, 159] };
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32i32 { for x in 0..32i32 {
+        let distance = (x - 16).pow(2) + (y - 16).pow(2);
+        if (65..=180).contains(&distance) || (x >= 14 && x <= 18 && y >= 3 && y <= 17) {
+            let offset = ((y * 32 + x) * 4) as usize; rgba[offset..offset + 3].copy_from_slice(&color); rgba[offset + 3] = 255;
+        }
+    } }
+    tauri::image::Image::new_owned(rgba, 32, 32)
+}
+fn show(app: &tauri::AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
+fn tray_menu(app: &tauri::AppHandle, status: &Status, data: &Data) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, CheckMenuItem, Submenu};
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(app, "open", "Открыть", true, None::<&str>)?)?;
+    let active = ["connected", "connecting", "reconnecting"].contains(&status.phase.as_str());
+    menu.append(&MenuItem::with_id(app, "toggle", if active { "Отключить" } else { "Подключить" }, true, None::<&str>)?)?;
+    let servers = Submenu::new(app, "Сервер", true)?;
+    servers.append(&CheckMenuItem::with_id(app, "server:auto", "Автовыбор", true, data.settings.selected == "auto", None::<&str>)?)?;
+    for sub in &data.subscriptions {
+        let group = Submenu::new(app, &sub.name, true)?;
+        for server in data.servers.iter().filter(|s| s.subscription_id == sub.id) {
+            group.append(&CheckMenuItem::with_id(app, format!("server:{}", server.id), &server.name, true, server.id == data.settings.selected, None::<&str>)?)?;
+        }
+        servers.append(&group)?;
+    }
+    menu.append(&servers)?;
+    menu.append(&MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?)?;
+    Ok(menu)
+}
+async fn connection(app: &tauri::AppHandle, enabled: bool) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    let request = if enabled {
+        let d = state.data.lock().await; Request::Connect(Plan::from(&*d))
+    } else { Request::Disconnect };
+    let result = ipc::call(request).await;
+    match &result {
+        Ok(_) => { state.pending.store(false, Ordering::Relaxed); state.log(if enabled { "Подключено" } else { "Отключено" }.into()).await; },
+        Err(error) => state.log(error.clone()).await,
+    }
+    result
+}
+#[tauri::command]
+async fn set_connection(app: tauri::AppHandle, enabled: bool) -> Result<Status, String> { connection(&app, enabled).await }
+#[tauri::command]
+async fn install_service(app: tauri::AppHandle) -> Result<(), String> { platform::install_service(&app.state::<AppState>().resources.join("relay-service.exe")) }
+#[tauri::command]
+async fn get_logs(state: tauri::State<'_, AppState>) -> Result<Value, String> { Ok(json!(*state.logs.lock().await)) }
+#[tauri::command]
+async fn test_servers(app: tauri::AppHandle, ids: Vec<String>, speed: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if !state.resources.join("sing-box.exe").is_file() { return Err("Не найден sing-box.exe".into()); }
+    if state.testing.swap(true, Ordering::SeqCst) { return Err("Проверка уже выполняется".into()); }
+    let result = async {
+        let servers: Vec<Server> = state.data.lock().await.servers.iter().filter(|s| ids.contains(&s.id)).cloned().collect();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(if speed { 1 } else { 4 }));
+        let mut jobs = tokio::task::JoinSet::new();
+        for server in servers {
+            let sem = semaphore.clone(); let handle = app.clone();
+            jobs.spawn(async move {
+                let _permit = sem.acquire().await.map_err(|_| "Проверка отменена")?;
+                let state = handle.state::<AppState>();
+                let id = server.id.clone();
+                let dir = state.path.parent().unwrap().join("probes").join(uuid::Uuid::new_v4().to_string());
+                let result = engine::probe(state.resources.join("sing-box.exe"), dir, server, speed).await;
+                let _guard = state.operation.lock().await;
+                let mut next = state.data.lock().await.clone();
+                if let Some(s) = next.servers.iter_mut().find(|s| s.id == id) {
+                    match result {
+                        Ok((latency, bandwidth)) => {
+                            s.available = Some(true); s.latency_ms = Some(latency); if speed { s.speed_mbps = bandwidth; }
+                            if speed && bandwidth.is_none() { state.log("Сервер доступен; измерить скорость не удалось".into()).await; let _ = handle.emit("operation-error", "Сервер доступен; измерить скорость не удалось"); }
+                        },
+                        Err(_) => { s.available = Some(false); s.latency_ms = None; if speed { s.speed_mbps = None; } },
+                    }
+                    store::save(&state.path, &next)?; *state.data.lock().await = next;
+                }
+                let _ = handle.emit("data-changed", ());
+                Ok::<(), String>(())
+            });
+        }
+        let mut error = None;
+        while let Some(result) = jobs.join_next().await { match result { Ok(Ok(())) => {}, Ok(Err(e)) => error = Some(e), Err(_) => error = Some("Проверка прервана".into()) } }
+        if let Some(error) = error { return Err(error); }
+        Ok(())
+    }.await;
+    state.testing.store(false, Ordering::SeqCst);
+    let _ = app.emit("data-changed", ());
+    result
+}
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
+        .on_window_event(|window, event| { if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); } })
+        .setup(|app| {
+            let dir = app.path().app_local_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("settings.dat");
+            let (data, error) = match store::load(&path) { Ok(data) => (data, None), Err(e) => (Data::default(), Some(e)) };
+            // Never replace an unreadable settings file with an empty configuration.
+            if let Some(error) = error { return Err(std::io::Error::other(error).into()); }
+            let res = resources(app.handle()).map_err(std::io::Error::other)?;
+            let auto_connect = data.settings.auto_connect;
+            app.manage(AppState { data: Mutex::new(data), path, resources: res, logs: Mutex::new(vec![]), pending: AtomicBool::new(false), operation: Mutex::new(()), testing: AtomicBool::new(false), quitting: AtomicBool::new(false) });
+            let menu = tauri::async_runtime::block_on(async { tray_menu(app.handle(), &Status::default(), &*app.state::<AppState>().data.lock().await) })?;
+            tauri::tray::TrayIconBuilder::with_id("relay").icon(icon("disconnected")).tooltip("Relay · Отключено").menu(&menu).show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| { if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event { show(tray.app_handle()); } })
+                .on_menu_event(|app, event| { match event.id.as_ref() {
+                    "open" => show(app),
+                    "toggle" => { let app = app.clone(); tauri::async_runtime::spawn(async move {
+                        let connected = ipc::call(Request::Status).await.map(|s| ["connected", "connecting", "reconnecting"].contains(&s.phase.as_str())).unwrap_or(false);
+                        if let Err(error) = connection(&app, !connected).await { let _ = app.emit("operation-error", error); show(&app); }
+                    }); },
+                    id if id.starts_with("server:") => {
+                        let id = id.trim_start_matches("server:").to_owned();
+                        let app = app.clone(); tauri::async_runtime::spawn(async move {
+                            let result = async {
+                                let mut settings = app.state::<AppState>().data.lock().await.settings.clone(); settings.selected = id;
+                                save_settings(app.state::<AppState>(), settings).await?;
+                                let status = ipc::call(Request::Status).await.ok();
+                                if status.map(|s| ["connected", "connecting", "reconnecting"].contains(&s.phase.as_str())).unwrap_or(false) { connection(&app, true).await?; }
+                                let _ = app.emit("data-changed", ());
+                                Ok::<(), String>(())
+                            }.await;
+                            if let Err(error) = result { let _ = app.emit("operation-error", error); show(&app); }
+                        });
+                    },
+                    "quit" => { let app = app.clone(); tauri::async_runtime::spawn(async move {
+                        let state = app.state::<AppState>();
+                        if state.quitting.swap(true, Ordering::SeqCst) { return; }
+                        if let Err(error) = ipc::call(Request::Disconnect).await {
+                            if error != "Служба Relay недоступна" {
+                                state.quitting.store(false, Ordering::SeqCst); let _ = app.emit("operation-error", error); show(&app); return;
+                            }
+                        }
+                        app.exit(0);
+                    }); },
+                    _ => {}
+                } }).build(app)?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if auto_connect {
+                    for _ in 0..30 {
+                        if ipc::call(Request::Status).await.is_ok() { break; }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    if let Err(e) = connection(&handle, true).await { handle.state::<AppState>().log(e).await; }
+                }
+                let mut previous = Status::default();
+                let mut menu_key = String::new();
+                loop {
+                    let status = ipc::call(Request::Status).await.unwrap_or_else(|_| Status { phase: "disconnected".into(), service_ready: false, ..Status::default() });
+                    {
+                        let state = handle.state::<AppState>(); let data = state.data.lock().await;
+                        let key = format!("{}:{}:{}:{}", status.phase, data.settings.selected, data.subscriptions.iter().map(|s| format!("{}:{}", s.id, s.name)).collect::<Vec<_>>().join("|"), data.servers.iter().map(|s| format!("{}:{}", s.id, s.name)).collect::<Vec<_>>().join("|"));
+                        if menu_key != key {
+                            if let (Some(tray), Ok(menu)) = (handle.tray_by_id("relay"), tray_menu(&handle, &status, &data)) { let _ = tray.set_menu(Some(menu)); }
+                            menu_key = key;
+                        }
+                    }
+                    if status != previous {
+                        let label = match status.phase.as_str() { "connected" => "Подключено", "connecting" => "Подключение", "reconnecting" => "Переподключение", "error" => "Ошибка", _ => "Отключено" };
+                        let server = { let state = handle.state::<AppState>(); let data = state.data.lock().await; data.servers.iter().find(|s| Some(&s.id) == status.server.as_ref()).map(|s| s.name.clone()).unwrap_or_default() };
+                        if let Some(tray) = handle.tray_by_id("relay") { let _ = tray.set_icon(Some(icon(&status.phase))); let _ = tray.set_tooltip(Some(format!("Relay · {label}{}", if server.is_empty() { String::new() } else { format!(" · {server}") }))); }
+                        if let Some(error) = &status.error { if previous.error.as_ref() != Some(error) { handle.state::<AppState>().log(error.clone()).await; } }
+                        previous = status.clone();
+                    }
+                    let _ = handle.emit("status", &status);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let state = handle.state::<AppState>();
+                    let due = { let d = state.data.lock().await; d.subscriptions.iter().filter(|s| now().saturating_sub(s.updated_at) >= d.settings.refresh_hours * 3600).map(|s| s.id.clone()).collect::<Vec<_>>() };
+                    for id in due { if let Err(error) = refresh(&state, id).await { state.log(error).await; } }
+                    let _ = handle.emit("data-changed", ());
+                }
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!()).expect("Не удалось запустить Relay");
+}
