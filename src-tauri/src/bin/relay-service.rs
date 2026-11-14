@@ -40,19 +40,42 @@ mod windows {
         let target = std::path::PathBuf::from(std::env::var_os("ProgramFiles").ok_or("Нет ProgramFiles")?).join("RelayTunnel");
         std::fs::create_dir_all(&target).map_err(|_| "Не удалось создать каталог службы")?;
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE).map_err(|_| "Нужны права администратора")?;
-        if manager.open_service("RelayTunnel", ServiceAccess::QUERY_STATUS).is_ok() { return Err("Служба уже установлена".into()); }
-        std::fs::copy(&source, target.join("relay-service.exe")).map_err(|_| "Не удалось установить службу")?;
+        if let Ok(service) = manager.open_service("RelayTunnel", ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE) {
+            let state = service.query_status().map_err(|_| "Не удалось проверить службу")?.current_state;
+            if state != ServiceState::Stopped && state != ServiceState::StopPending {
+                service.stop().map_err(|_| "Не удалось остановить старую службу")?;
+            }
+            let mut stopped = false;
+            for _ in 0..120 {
+                if service.query_status().map_err(|_| "Не удалось проверить остановку службы")?.current_state == ServiceState::Stopped { stopped = true; break; }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !stopped { return Err("Старая служба не остановилась за 30 секунд".into()); }
+            service.delete().map_err(|_| "Не удалось обновить регистрацию службы")?;
+        }
+        let mut copied = false;
+        for _ in 0..40 {
+            if std::fs::copy(&source, target.join("relay-service.exe")).is_ok() { copied = true; break; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !copied { return Err("Не удалось заменить старую службу".into()); }
         std::fs::copy(core, target.join("sing-box.exe")).map_err(|_| "Не удалось установить ядро")?;
         let runtime = target.join("runtime");
         std::fs::create_dir_all(&runtime).map_err(|_| "Не удалось создать каталог конфигурации")?;
         let acl = std::process::Command::new("icacls.exe").arg(&runtime).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]).output().map_err(|_| "Ошибка прав каталога")?;
         if !acl.status.success() { return Err("Не удалось защитить конфигурацию".into()); }
-        let service = manager.create_service(&ServiceInfo {
+        let info = ServiceInfo {
             name: "RelayTunnel".into(), display_name: "Relay Tunnel".into(), service_type: ServiceType::OWN_PROCESS,
             start_type: ServiceStartType::AutoStart, error_control: ServiceErrorControl::Normal,
             executable_path: target.join("relay-service.exe"), launch_arguments: vec![sid.into()],
             dependencies: vec![], account_name: None, account_password: None,
-        }, ServiceAccess::START).map_err(|_| "Не удалось зарегистрировать службу")?;
+        };
+        let mut created = None;
+        for _ in 0..40 {
+            if let Ok(service) = manager.create_service(&info, ServiceAccess::START) { created = Some(service); break; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let service = created.ok_or("Не удалось зарегистрировать службу")?;
         service.start::<&str>(&[]).map_err(|_| "Не удалось запустить службу")?;
         Ok(())
     }

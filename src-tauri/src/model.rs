@@ -11,10 +11,16 @@ pub struct Server {
     pub latency_ms: Option<u64>,
     pub speed_mbps: Option<f64>,
     pub available: Option<bool>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ImportReport { pub added: usize, pub skipped: usize, pub reasons: std::collections::BTreeMap<String, usize> }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: String, pub name: String, pub url: String, pub updated_at: u64,
+    #[serde(default)]
+    pub import: ImportReport,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Rule { pub id: String, pub kind: String, pub value: String, pub action: String }
@@ -36,6 +42,8 @@ pub struct Data {
 pub struct Status {
     pub phase: String, pub server: Option<String>, pub error: Option<String>,
     pub service_ready: bool, pub retry_in: u64,
+    #[serde(default)]
+    pub version: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan { pub servers: Vec<Server>, pub rules: Vec<Rule>, pub settings: Settings }

@@ -47,8 +47,8 @@ pub fn generate(plan: &Plan, api_port: u16, secret: &str, socks_port: Option<u16
     };
     let default = if plan.settings.route_mode == "selected" { "direct" } else { "proxy" };
     Ok(json!({
-        "log": {"level": "error", "disabled": true},
-        "dns": {"servers": [{"type": "udp", "tag": "local", "server": "1.1.1.1", "detour": "direct"}, {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"}], "rules": dns_rules, "final": if default == "proxy" { "remote" } else { "local" }, "strategy": "prefer_ipv4"},
+        "log": {"level": "error", "timestamp": false},
+        "dns": {"servers": [{"type": "udp", "tag": "local", "server": "1.1.1.1"}, {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"}], "rules": dns_rules, "final": if default == "proxy" { "remote" } else { "local" }, "strategy": "prefer_ipv4"},
         "inbounds": [inbound], "outbounds": outbounds,
         "route": {"rules": rules, "final": default, "auto_detect_interface": true, "default_domain_resolver": "local"},
         "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{api_port}"), "secret": secret}}

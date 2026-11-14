@@ -1,7 +1,41 @@
 use crate::{config, model::*};
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Stdio, time::{Duration, Instant}};
-use tokio::{process::{Child, Command}, time::{sleep, timeout}};
+use std::{collections::VecDeque, path::PathBuf, process::Stdio, sync::Arc, time::{Duration, Instant}};
+use tokio::{io::AsyncReadExt, process::{Child, Command}, sync::Mutex, task::JoinHandle, time::{sleep, timeout}};
+
+#[derive(Debug)]
+pub enum EngineError { Startup(String), Network(String) }
+impl From<String> for EngineError { fn from(value: String) -> Self { Self::Startup(value) } }
+impl From<&str> for EngineError { fn from(value: &str) -> Self { Self::Startup(value.into()) } }
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Startup(message) | Self::Network(message) => f.write_str(message) }
+    }
+}
+
+fn redact(message: &str, plan: &Plan) -> String {
+    fn values(value: &Value, output: &mut Vec<String>) {
+        match value {
+            Value::Object(fields) => for (key, value) in fields {
+                if ["uuid", "password", "public_key", "short_id"].contains(&key.as_str()) || key.eq_ignore_ascii_case("authorization") {
+                    if let Some(secret) = value.as_str().filter(|v| !v.is_empty()) { output.push(secret.to_owned()); }
+                } else { values(value, output); }
+            },
+            Value::Array(items) => for value in items { values(value, output); },
+            _ => {},
+        }
+    }
+    let mut secrets = vec![];
+    for server in &plan.servers { values(&server.outbound, &mut secrets); }
+    secrets.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut clean = message.to_owned();
+    for secret in secrets {
+        let encoded = serde_json::to_string(&secret).unwrap_or_default();
+        clean = clean.replace(&secret, "[скрыто]");
+        if encoded.len() > 2 { clean = clean.replace(&encoded[1..encoded.len() - 1], "[скрыто]"); }
+    }
+    clean.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect()
+}
 
 pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 fn port() -> Result<u16, String> {
@@ -19,12 +53,13 @@ pub struct Engine {
     client: reqwest::Client, api: u16, secret: String, wanted: bool,
     failures: u32, retry_at: u64, health_failures: u32, fallback_offset: usize,
     owns_tun: bool,
+    stderr: Arc<Mutex<VecDeque<u8>>>, stderr_task: Option<JoinHandle<()>>,
     #[cfg(windows)] job: Option<WinJob>,
 }
 impl Engine {
     pub fn new(core: PathBuf, directory: PathBuf) -> Result<Self, String> {
         let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(5)).build().map_err(|_| "Ошибка HTTP-клиента")?;
-        Ok(Self { core, directory, child: None, plan: None, client, api: 0, secret: String::new(), wanted: false, failures: 0, retry_at: 0, health_failures: 0, fallback_offset: 0, owns_tun: false, #[cfg(windows)] job: None, status: Status { phase: "disconnected".into(), service_ready: true, ..Status::default() } })
+        Ok(Self { core, directory, child: None, plan: None, client, api: 0, secret: String::new(), wanted: false, failures: 0, retry_at: 0, health_failures: 0, fallback_offset: 0, owns_tun: false, stderr: Arc::new(Mutex::new(VecDeque::new())), stderr_task: None, #[cfg(windows)] job: None, status: Status { phase: "disconnected".into(), service_ready: true, version: env!("CARGO_PKG_VERSION").into(), ..Status::default() } })
     }
     async fn api_get(&self, path: &str) -> Result<Value, String> {
         self.client.get(format!("http://127.0.0.1:{}{path}", self.api)).bearer_auth(&self.secret).send().await.map_err(|_| "Ядро не отвечает")?.error_for_status().map_err(|_| "Ошибка API ядра")?.json().await.map_err(|_| "Ошибка ответа ядра".into())
@@ -45,34 +80,68 @@ impl Engine {
         self.wanted = true;
         self.failures = 0;
         self.fallback_offset = 0;
-        let result = self.start(None).await;
-        if let Err(ref e) = result { self.stop_child().await; self.retry(e.clone()); }
-        result.map(|_| self.status.clone())
+        match self.start(None).await {
+            Ok(()) => Ok(self.status.clone()),
+            Err(error) => { self.stop_child().await; self.start_failed(&error); Err(error.to_string()) },
+        }
     }
-    async fn start(&mut self, socks: Option<u16>) -> Result<(), String> {
+    fn start_failed(&mut self, error: &EngineError) {
+        match error {
+            EngineError::Network(message) => self.retry(message.clone()),
+            EngineError::Startup(message) => {
+                self.wanted = false; self.status.phase = "error".into();
+                self.status.error = Some(message.clone()); self.status.retry_in = 0;
+                self.status.server = None;
+            },
+        }
+    }
+    async fn finish_stderr(&mut self) {
+        if let Some(mut task) = self.stderr_task.take() {
+            if timeout(Duration::from_secs(1), &mut task).await.is_err() { task.abort(); }
+        }
+    }
+    async fn start(&mut self, socks: Option<u16>) -> Result<(), EngineError> {
         self.status.phase = "connecting".into(); self.status.error = None;
         self.api = port()?; self.secret = uuid::Uuid::new_v4().to_string();
         let config = config::generate(self.plan.as_ref().ok_or("Нет конфигурации")?, self.api, &self.secret, socks)?;
         tokio::fs::create_dir_all(&self.directory).await.map_err(|_| "Не удалось создать каталог ядра")?;
         let path = self.directory.join("session.json");
         tokio::fs::write(&path, serde_json::to_vec(&config).unwrap()).await.map_err(|_| "Не удалось записать конфигурацию")?;
-        self.child = Some(command(&self.core).arg("run").arg("-c").arg(&path).current_dir(&self.directory).spawn().map_err(|_| "Не удалось запустить sing-box")?);
+        self.stderr = Arc::new(Mutex::new(VecDeque::new()));
+        let mut child = command(&self.core).arg("--disable-color").arg("run").arg("-c").arg(&path).current_dir(&self.directory).stderr(Stdio::piped()).spawn().map_err(|e| format!("Не удалось запустить sing-box: {e}"))?;
+        let mut reader = child.stderr.take().ok_or("Не удалось открыть журнал ядра")?;
+        let buffer = self.stderr.clone();
+        self.stderr_task = Some(tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(length) = reader.read(&mut chunk).await {
+                if length == 0 { break; }
+                let mut output = buffer.lock().await;
+                output.extend(&chunk[..length]);
+                while output.len() > 8192 { output.pop_front(); }
+            }
+        }));
+        self.child = Some(child);
         self.owns_tun = socks.is_none();
         #[cfg(windows)] { self.job = Some(WinJob::attach(self.child.as_ref().unwrap().raw_handle().ok_or("Нет дескриптора ядра")?)?); }
         let readiness = timeout(Duration::from_secs(8), async {
             loop {
-                if self.child.as_mut().unwrap().try_wait().map_err(|_| "Ошибка процесса ядра")?.is_some() { return Err("Ядро завершилось. Проверьте совместимость конфигурации и версию sing-box".to_string()); }
+                if let Some(exit) = self.child.as_mut().unwrap().try_wait().map_err(|_| "Ошибка процесса ядра")? {
+                    self.finish_stderr().await;
+                    let bytes = self.stderr.lock().await.iter().copied().collect::<Vec<_>>();
+                    let detail = redact(String::from_utf8_lossy(&bytes).trim(), self.plan.as_ref().unwrap());
+                    return Err(if detail.is_empty() { format!("Ядро завершилось с кодом {exit}") } else { format!("Ошибка запуска ядра: {detail}") });
+                }
                 if self.api_get("/version").await.is_ok() { return Ok(()); }
                 sleep(Duration::from_millis(120)).await;
             }
         }).await.map_err(|_| "Ядро не запустилось за 8 секунд".to_string()).and_then(|r| r);
-        if let Err(error) = readiness { self.stop_child().await; return Err(error); }
+        if let Err(error) = readiness { self.stop_child().await; return Err(EngineError::Startup(error)); }
         let current = self.api_get("/proxies/proxy").await?;
         self.status.server = current["now"].as_str().map(str::to_owned);
         if socks.is_none() {
             let id = self.status.server.clone().ok_or("Не выбран сервер")?;
             if self.delay(&id).await.is_err() {
-                if self.plan.as_ref().unwrap().settings.selected != "auto" || !self.failover().await { self.stop_child().await; return Err("Нет доступа через выбранный сервер".into()); }
+                if self.plan.as_ref().unwrap().settings.selected != "auto" || !self.failover().await { self.stop_child().await; return Err(EngineError::Network("Нет доступа через выбранный сервер".into())); }
             }
         }
         self.status.phase = "connected".into(); self.status.error = None; self.status.retry_in = 0;
@@ -104,7 +173,7 @@ impl Engine {
         if self.child.is_none() {
             self.status.retry_in = self.retry_at.saturating_sub(now());
             if now() >= self.retry_at {
-                if let Err(error) = self.start(None).await { self.stop_child().await; self.retry(error); }
+                if let Err(error) = self.start(None).await { self.stop_child().await; self.start_failed(&error); }
             }
             return;
         }
@@ -120,6 +189,7 @@ impl Engine {
     }
     async fn stop_child(&mut self) {
         if let Some(mut child) = self.child.take() { let _ = child.kill().await; let _ = child.wait().await; }
+        self.finish_stderr().await;
         #[cfg(windows)] { self.job = None; }
         if self.owns_tun { cleanup_tun().await; self.owns_tun = false; }
         let _ = tokio::fs::remove_file(self.directory.join("session.json")).await;
@@ -127,7 +197,7 @@ impl Engine {
     pub async fn disconnect(&mut self) {
         self.wanted = false;
         self.stop_child().await;
-        self.status = Status { phase: "disconnected".into(), service_ready: true, ..Status::default() };
+        self.status = Status { phase: "disconnected".into(), service_ready: true, version: env!("CARGO_PKG_VERSION").into(), ..Status::default() };
     }
 }
 pub async fn cleanup_tun() {
@@ -158,14 +228,14 @@ impl WinJob {
 }
 #[cfg(windows)]
 impl Drop for WinJob { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
-pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: bool) -> Result<(u64, Option<f64>), String> {
+pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: bool) -> Result<(u64, Option<f64>), EngineError> {
     let socks = port()?;
     let id = server.id.clone();
     let mut engine = Engine::new(core, directory.clone())?;
     engine.plan = Some(Plan { servers: vec![server], rules: vec![], settings: Settings { selected: id.clone(), ..Settings::default() } });
     let result = async {
         engine.start(Some(socks)).await?;
-        let latency = engine.delay(&id).await?;
+        let latency = engine.delay(&id).await.map_err(EngineError::Network)?;
         let speed_value = if speed { async {
             let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks}")).map_err(|_| "Ошибка прокси")?).timeout(Duration::from_secs(25)).build().map_err(|_| "Ошибка HTTP-клиента")?;
             let start = Instant::now();

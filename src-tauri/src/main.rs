@@ -34,42 +34,42 @@ fn resources(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 #[tauri::command]
 async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     let d = state.data.lock().await;
-    let subscriptions: Vec<Value> = d.subscriptions.iter().map(|s| json!({"id": s.id, "name": s.name, "updated_at": s.updated_at, "count": d.servers.iter().filter(|server| server.subscription_id == s.id).count()})).collect();
-    let servers: Vec<Value> = d.servers.iter().map(|s| json!({"id": s.id, "subscription_id": s.subscription_id, "name": s.name, "protocol": s.protocol, "latency_ms": s.latency_ms, "speed_mbps": s.speed_mbps, "available": s.available})).collect();
+    let subscriptions: Vec<Value> = d.subscriptions.iter().map(|s| json!({"id": s.id, "name": s.name, "updated_at": s.updated_at, "import": s.import, "count": d.servers.iter().filter(|server| server.subscription_id == s.id).count()})).collect();
+    let servers: Vec<Value> = d.servers.iter().map(|s| json!({"id": s.id, "subscription_id": s.subscription_id, "name": s.name, "protocol": s.protocol, "latency_ms": s.latency_ms, "speed_mbps": s.speed_mbps, "available": s.available, "last_error": s.last_error})).collect();
     Ok(json!({"subscriptions": subscriptions, "servers": servers, "rules": d.rules, "settings": d.settings, "pending": state.pending.load(Ordering::Relaxed), "testing": state.testing.load(Ordering::Relaxed)}))
 }
-async fn refresh(state: &AppState, id: String) -> Result<usize, String> {
+async fn refresh(state: &AppState, id: String) -> Result<ImportReport, String> {
     let current = state.data.lock().await.subscriptions.iter().find(|s| s.id == id).cloned().ok_or("Подписка не найдена")?;
-    let (mut incoming, skipped) = subscription::fetch(&current.url, &id).await?;
+    let (incoming, report) = subscription::fetch(&current.url, &id).await?;
     let _guard = state.operation.lock().await;
     let mut next = state.data.lock().await.clone();
     let sub = next.subscriptions.iter_mut().find(|s| s.id == id).ok_or("Подписка удалена")?;
     sub.updated_at = now();
-    for server in &mut incoming {
-        if let Some(old) = next.servers.iter().find(|s| s.id == server.id) { server.latency_ms = old.latency_ms; server.speed_mbps = old.speed_mbps; server.available = old.available; }
-    }
+    sub.import = report.clone();
     next.servers.retain(|s| s.subscription_id != id); next.servers.extend(incoming);
     if next.settings.selected != "auto" && !next.servers.iter().any(|s| s.id == next.settings.selected) { next.settings.selected = "auto".into(); }
     state.commit(next).await?;
-    state.log(format!("Подписка обновлена; пропущено серверов: {skipped}")).await;
-    Ok(skipped)
+    state.log(format!("Подписка обновлена: {}, пропущено: {}", report.added, report.skipped)).await;
+    for (reason, count) in &report.reasons { state.log(format!("{reason}: {count}")).await; }
+    Ok(report)
 }
 #[tauri::command]
-async fn add_subscription(state: tauri::State<'_, AppState>, name: String, url: String) -> Result<usize, String> {
+async fn add_subscription(state: tauri::State<'_, AppState>, name: String, url: String) -> Result<ImportReport, String> {
     let name = name.trim(); let url = url.trim();
     if name.is_empty() || name.len() > 120 { return Err("Введите название подписки".into()); }
     let id = uuid::Uuid::new_v4().to_string();
-    let (servers, skipped) = subscription::fetch(url, &id).await?;
+    let (servers, report) = subscription::fetch(url, &id).await?;
     let _guard = state.operation.lock().await;
     let mut next = state.data.lock().await.clone();
     if next.subscriptions.iter().any(|s| s.url == url) { return Err("Подписка уже добавлена".into()); }
-    next.subscriptions.push(Subscription { id, name: name.into(), url: url.into(), updated_at: now() });
+    next.subscriptions.push(Subscription { id, name: name.into(), url: url.into(), updated_at: now(), import: report.clone() });
     next.servers.extend(servers); state.commit(next).await?;
-    state.log(format!("Подписка добавлена; пропущено серверов: {skipped}")).await;
-    Ok(skipped)
+    state.log(format!("Подписка добавлена: {}, пропущено: {}", report.added, report.skipped)).await;
+    for (reason, count) in &report.reasons { state.log(format!("{reason}: {count}")).await; }
+    Ok(report)
 }
 #[tauri::command]
-async fn update_subscription(state: tauri::State<'_, AppState>, id: String) -> Result<usize, String> { refresh(&state, id).await }
+async fn update_subscription(state: tauri::State<'_, AppState>, id: String) -> Result<ImportReport, String> { refresh(&state, id).await }
 #[tauri::command]
 async fn edit_subscription(state: tauri::State<'_, AppState>, id: String, name: Option<String>, remove: bool) -> Result<(), String> {
     let _guard = state.operation.lock().await;
@@ -137,6 +137,9 @@ fn tray_menu(app: &tauri::AppHandle, status: &Status, data: &Data) -> tauri::Res
 }
 async fn connection(app: &tauri::AppHandle, enabled: bool) -> Result<Status, String> {
     let state = app.state::<AppState>();
+    if enabled && ipc::call(Request::Status).await?.version != env!("CARGO_PKG_VERSION") {
+        return Err("Обновите службу Relay".into());
+    }
     let request = if enabled {
         let d = state.data.lock().await; Request::Connect(Plan::from(&*d))
     } else { Request::Disconnect };
@@ -170,19 +173,25 @@ async fn test_servers(app: tauri::AppHandle, ids: Vec<String>, speed: bool) -> R
                 let id = server.id.clone();
                 let dir = state.path.parent().unwrap().join("probes").join(uuid::Uuid::new_v4().to_string());
                 let result = engine::probe(state.resources.join("sing-box.exe"), dir, server, speed).await;
+                let mut startup_error = None;
                 let _guard = state.operation.lock().await;
                 let mut next = state.data.lock().await.clone();
                 if let Some(s) = next.servers.iter_mut().find(|s| s.id == id) {
                     match result {
                         Ok((latency, bandwidth)) => {
-                            s.available = Some(true); s.latency_ms = Some(latency); if speed { s.speed_mbps = bandwidth; }
+                            s.available = Some(true); s.last_error = None; s.latency_ms = Some(latency); if speed { s.speed_mbps = bandwidth; }
                             if speed && bandwidth.is_none() { state.log("Сервер доступен; измерить скорость не удалось".into()).await; let _ = handle.emit("operation-error", "Сервер доступен; измерить скорость не удалось"); }
                         },
-                        Err(_) => { s.available = Some(false); s.latency_ms = None; if speed { s.speed_mbps = None; } },
+                        Err(engine::EngineError::Network(error)) => { s.available = Some(false); s.last_error = Some(error); s.latency_ms = None; if speed { s.speed_mbps = None; } },
+                        Err(engine::EngineError::Startup(error)) => {
+                            s.available = None; s.latency_ms = None; s.speed_mbps = None;
+                            s.last_error = Some(error.clone()); startup_error = Some(error);
+                        },
                     }
                     store::save(&state.path, &next)?; *state.data.lock().await = next;
                 }
                 let _ = handle.emit("data-changed", ());
+                if let Some(error) = startup_error { state.log(error.clone()).await; return Err(error); }
                 Ok::<(), String>(())
             });
         }
