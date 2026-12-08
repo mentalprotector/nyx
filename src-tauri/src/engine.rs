@@ -1,7 +1,7 @@
 use crate::{config, model::*};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, path::PathBuf, process::Stdio, sync::Arc, time::{Duration, Instant}};
-use tokio::{io::AsyncReadExt, process::{Child, Command}, sync::Mutex, task::JoinHandle, time::{sleep, timeout}};
+use tokio::{io::AsyncReadExt, process::{Child, Command}, sync::Mutex, task::{JoinHandle, JoinSet}, time::{sleep, timeout}};
 
 #[derive(Debug)]
 pub enum EngineError { Startup(String), Network(String) }
@@ -52,14 +52,14 @@ pub struct Engine {
     core: PathBuf, directory: PathBuf, child: Option<Child>, plan: Option<Plan>,
     client: reqwest::Client, api: u16, secret: String, wanted: bool,
     failures: u32, retry_at: u64, health_failures: u32, fallback_offset: usize,
-    owns_tun: bool,
+    owns_tun: bool, validation_pending: bool, health_check_at: Instant,
     stderr: Arc<Mutex<VecDeque<u8>>>, stderr_task: Option<JoinHandle<()>>,
     #[cfg(windows)] job: Option<WinJob>,
 }
 impl Engine {
     pub fn new(core: PathBuf, directory: PathBuf) -> Result<Self, String> {
         let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(5)).build().map_err(|_| "Ошибка HTTP-клиента")?;
-        Ok(Self { core, directory, child: None, plan: None, client, api: 0, secret: String::new(), wanted: false, failures: 0, retry_at: 0, health_failures: 0, fallback_offset: 0, owns_tun: false, stderr: Arc::new(Mutex::new(VecDeque::new())), stderr_task: None, #[cfg(windows)] job: None, status: Status { phase: "disconnected".into(), service_ready: true, version: env!("CARGO_PKG_VERSION").into(), ..Status::default() } })
+        Ok(Self { core, directory, child: None, plan: None, client, api: 0, secret: String::new(), wanted: false, failures: 0, retry_at: 0, health_failures: 0, fallback_offset: 0, owns_tun: false, validation_pending: false, health_check_at: Instant::now(), stderr: Arc::new(Mutex::new(VecDeque::new())), stderr_task: None, #[cfg(windows)] job: None, status: Status { phase: "disconnected".into(), service_ready: true, version: env!("CARGO_PKG_VERSION").into(), ..Status::default() } })
     }
     async fn api_get(&self, path: &str) -> Result<Value, String> {
         self.client.get(format!("http://127.0.0.1:{}{path}", self.api)).bearer_auth(&self.secret).send().await.map_err(|_| "Ядро не отвечает")?.error_for_status().map_err(|_| "Ошибка API ядра")?.json().await.map_err(|_| "Ошибка ответа ядра".into())
@@ -73,14 +73,16 @@ impl Engine {
         result["delay"].as_u64().ok_or("Нет доступа через сервер".into())
     }
     pub async fn connect(&mut self, plan: Plan) -> Result<Status, String> {
-        config::generate(&plan, 1, "validate", None)?;
         if !self.core.is_file() { return Err("Не найден sing-box.exe".into()); }
+        let api = port()?;
+        let secret = uuid::Uuid::new_v4().to_string();
+        let config = config::generate(&plan, api, &secret, None)?;
         self.stop_child().await;
         self.plan = Some(plan);
         self.wanted = true;
         self.failures = 0;
         self.fallback_offset = 0;
-        match self.start(None).await {
+        match self.start_config(None, api, secret, config).await {
             Ok(()) => Ok(self.status.clone()),
             Err(error) => { self.stop_child().await; self.start_failed(&error); Err(error.to_string()) },
         }
@@ -101,9 +103,16 @@ impl Engine {
         }
     }
     async fn start(&mut self, socks: Option<u16>) -> Result<(), EngineError> {
+        if !self.core.is_file() { return Err(EngineError::Startup("Не найден sing-box.exe".into())); }
+        let api = port()?;
+        let secret = uuid::Uuid::new_v4().to_string();
+        let config = config::generate(self.plan.as_ref().ok_or("Нет конфигурации")?, api, &secret, socks)?;
+        self.start_config(socks, api, secret, config).await
+    }
+    async fn start_config(&mut self, socks: Option<u16>, api: u16, secret: String, config: Value) -> Result<(), EngineError> {
         self.status.phase = "connecting".into(); self.status.error = None;
-        self.api = port()?; self.secret = uuid::Uuid::new_v4().to_string();
-        let config = config::generate(self.plan.as_ref().ok_or("Нет конфигурации")?, self.api, &self.secret, socks)?;
+        self.validation_pending = false;
+        self.api = api; self.secret = secret;
         tokio::fs::create_dir_all(&self.directory).await.map_err(|_| "Не удалось создать каталог ядра")?;
         let path = self.directory.join("session.json");
         tokio::fs::write(&path, serde_json::to_vec(&config).unwrap()).await.map_err(|_| "Не удалось записать конфигурацию")?;
@@ -139,12 +148,12 @@ impl Engine {
         let current = self.api_get("/proxies/proxy").await?;
         self.status.server = current["now"].as_str().map(str::to_owned);
         if socks.is_none() {
-            let id = self.status.server.clone().ok_or("Не выбран сервер")?;
-            if self.delay(&id).await.is_err() {
-                if self.plan.as_ref().unwrap().settings.selected != "auto" || !self.failover().await { self.stop_child().await; return Err(EngineError::Network("Нет доступа через выбранный сервер".into())); }
-            }
+            self.status.server.clone().ok_or("Не выбран сервер")?;
+            self.validation_pending = true;
+            self.health_check_at = Instant::now() + Duration::from_secs(1);
         }
-        self.status.phase = "connected".into(); self.status.error = None; self.status.retry_in = 0;
+        self.status.phase = if self.validation_pending { "connecting" } else { "connected" }.into();
+        self.status.error = None; self.status.retry_in = 0;
         self.health_failures = 0;
         Ok(())
     }
@@ -157,8 +166,21 @@ impl Engine {
         let count = candidates.len();
         candidates.rotate_left(self.fallback_offset % count);
         self.fallback_offset = (self.fallback_offset + 5) % count;
+        let mut checks = JoinSet::new();
         for server in candidates.into_iter().take(5) {
-            if self.delay(&server.id).await.is_ok() && self.select(&server.id).await.is_ok() { self.status.server = Some(server.id); return true; }
+            let client = self.client.clone(); let api = self.api; let secret = self.secret.clone();
+            checks.spawn(async move {
+                let result = client.get(format!("http://127.0.0.1:{api}/proxies/{}/delay", server.id))
+                    .bearer_auth(secret).query(&[("url", PROBE_URL), ("timeout", "3500")]).send().await
+                    .map_err(|_| ())?.error_for_status().map_err(|_| ())?.json::<Value>().await.map_err(|_| ())?;
+                result["delay"].as_u64().map(|_| server.id).ok_or(())
+            });
+        }
+        while let Some(result) = checks.join_next().await {
+            if let Ok(Ok(id)) = result {
+                checks.abort_all();
+                if self.select(&id).await.is_ok() { self.status.server = Some(id); return true; }
+            }
         }
         false
     }
@@ -179,19 +201,32 @@ impl Engine {
         }
         let exited = self.child.as_mut().unwrap().try_wait().map(|s| s.is_some()).unwrap_or(true);
         if exited { self.stop_child().await; self.retry("Ядро завершилось".into()); return; }
+        if !self.validation_pending && Instant::now() < self.health_check_at { return; }
+        let initial_check = self.validation_pending;
+        self.validation_pending = false;
+        self.health_check_at = Instant::now() + Duration::from_secs(5);
         let good = match self.status.server.clone() { Some(id) => self.delay(&id).await.is_ok(), None => false };
         if good { self.health_failures = 0; self.failures = 0; self.status.phase = "connected".into(); self.status.error = None; return; }
         self.health_failures += 1;
+        if initial_check {
+            if self.plan.as_ref().unwrap().settings.selected == "auto" && self.failover().await { self.health_failures = 0; self.status.phase = "connected".into(); return; }
+            self.stop_child().await; self.retry("Нет доступа через выбранный сервер".into()); return;
+        }
         if self.health_failures < 2 { return; }
         self.status.phase = "reconnecting".into();
         if self.plan.as_ref().unwrap().settings.selected == "auto" && self.failover().await { self.health_failures = 0; self.status.phase = "connected".into(); return; }
         self.stop_child().await; self.retry("Соединение потеряно".into());
     }
     async fn stop_child(&mut self) {
-        if let Some(mut child) = self.child.take() { let _ = child.kill().await; let _ = child.wait().await; }
+        let child = self.child.take();
+        let owns_tun = self.owns_tun;
+        let stop = async move { if let Some(mut child) = child { let _ = child.kill().await; let _ = child.wait().await; } };
+        let cleanup = async move { if owns_tun { cleanup_tun().await; } };
+        tokio::join!(stop, cleanup);
         self.finish_stderr().await;
         #[cfg(windows)] { self.job = None; }
-        if self.owns_tun { cleanup_tun().await; self.owns_tun = false; }
+        self.owns_tun = false;
+        self.validation_pending = false;
         let _ = tokio::fs::remove_file(self.directory.join("session.json")).await;
     }
     pub async fn disconnect(&mut self) {

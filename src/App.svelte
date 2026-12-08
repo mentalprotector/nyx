@@ -35,7 +35,10 @@
     await perform('connection', async () => {
       const previous = status;
       status = { ...status, phase: active ? 'disconnected' : 'connecting', error: null };
-      try { status = await invoke<Status>('set_connection', { enabled: !['connected', 'connecting', 'reconnecting'].includes(previous.phase) }); await reload(); }
+      try {
+        status = await invoke<Status>('set_connection', { enabled: !['connected', 'connecting', 'reconnecting'].includes(previous.phase) });
+        data = { ...data, pending: false };
+      }
       catch (error) { status = previous; throw error; }
     });
   }
@@ -83,11 +86,14 @@
     };
     void (async () => {
       try {
-        appVersion = await getVersion();
-        await addListener<Status>('status', value => { if (busy !== 'connection') status = value; });
-        await addListener('data-changed', () => { void reload().catch(e => message(String(e), true)); });
-        await addListener<string>('operation-error', value => message(value, true));
-        await reload(); ready = true;
+        await Promise.all([
+          getVersion().then(value => appVersion = value),
+          addListener<Status>('status', value => { if (busy !== 'connection') status = value; }),
+          addListener('data-changed', () => { void reload().catch(e => message(String(e), true)); }),
+          addListener<string>('operation-error', value => message(value, true)),
+          reload()
+        ]);
+        ready = true;
       } catch (error) { message(String(error), true); }
     })();
     return () => { closed = true; cleanup.forEach(fn => fn()); };
@@ -117,7 +123,7 @@
       {#if status.error && status.error !== notice}<div class="notice error" role="status">{status.error}</div>{/if}
       {#if ready && !status.service_ready}<div class="service-row"><span>Служба не установлена или остановлена</span><button disabled={!!busy} onclick={() => perform('install', async () => { await invoke('install_service'); message('Ожидание службы'); })}>Установить службу</button></div>{/if}
       {#if serviceOutdated}<div class="service-row"><span>Служба требует обновления</span><button disabled={!!busy} onclick={() => perform('install', async () => { await invoke('install_service'); message('Обновление службы'); })}>Обновить службу</button></div>{/if}
-      {#if data.pending && active}<div class="service-row"><span>Есть неприменённые изменения</span><button disabled={!!busy} onclick={() => perform('apply', async () => { status = await invoke('set_connection', { enabled: true }); await reload(); })}>Применить</button></div>{/if}
+      {#if data.pending && active}<div class="service-row"><span>Есть неприменённые изменения</span><button disabled={!!busy} onclick={() => perform('apply', async () => { status = await invoke('set_connection', { enabled: true }); data = { ...data, pending: false }; })}>Применить</button></div>{/if}
       <div class="page-title"><h1>{pages.find(p => p.id === page)?.name}</h1>{#if page === 'servers'}<span class="count">{visible.length}</span>{/if}
         <div class="title-actions">
           {#if page === 'subscriptions'}<button class="primary" disabled={!!busy} onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить</button>{/if}

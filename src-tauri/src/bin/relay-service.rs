@@ -114,7 +114,7 @@ mod windows {
         let monitor_engine = engine.clone(); let monitor_snapshot = snapshot.clone(); let mut monitor_stop = stop.clone();
         let monitor = tokio::spawn(async move {
             loop {
-                tokio::select! { _ = monitor_stop.changed() => break, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
+                tokio::select! { _ = monitor_stop.changed() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
                 let mut e = monitor_engine.lock().await; e.tick().await; *monitor_snapshot.lock().await = e.status.clone();
             }
         });
