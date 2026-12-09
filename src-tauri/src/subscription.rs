@@ -14,7 +14,20 @@ fn unbase64(s: &str) -> Option<String> {
 pub fn validate_outbound(v: &Value) -> Result<(), String> {
     let protocol = v["type"].as_str().unwrap_or("");
     if !["vless", "hysteria2"].contains(&protocol) { return Err("Поддерживаются VLESS и Hysteria2".into()); }
-    if v["server"].as_str().unwrap_or("").is_empty() || v["server_port"].as_u64().filter(|p| *p > 0 && *p <= 65535).is_none() { return Err("Некорректный адрес сервера".into()); }
+    if v["server"].as_str().unwrap_or("").is_empty() { return Err("Некорректный адрес сервера".into()); }
+    let server_port = v["server_port"].as_u64().filter(|p| *p > 0 && *p <= 65535).is_some();
+    let server_ports = match v.get("server_ports") {
+        Some(Value::String(value)) => !value.trim().is_empty(),
+        Some(Value::Array(values)) => !values.is_empty() && values.iter().all(|value| value.as_str().is_some_and(|s| !s.trim().is_empty())),
+        Some(_) => false,
+        None => false,
+    };
+    if protocol == "hysteria2" {
+        if server_port && v.get("server_ports").is_some() { return Err("Конфликт параметров порта Hysteria2".into()); }
+        if (!server_port && !server_ports) || (v.get("server_port").is_some() && !server_port) { return Err("Некорректный адрес сервера".into()); }
+    } else if !server_port || v.get("server_ports").is_some() || v.get("hop_interval").is_some() {
+        return Err("Некорректный адрес сервера".into());
+    }
     let fields = ["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "password", "tls", "transport", "obfs", "up_mbps", "down_mbps", "server_ports", "hop_interval"];
     if v.as_object().ok_or("Некорректный сервер")?.keys().any(|k| !fields.contains(&k.as_str())) { return Err("Неподдерживаемые параметры сервера".into()); }
     if protocol == "vless" && uuid::Uuid::parse_str(v["uuid"].as_str().unwrap_or("")).is_err() { return Err("Некорректный UUID".into()); }
@@ -22,14 +35,22 @@ pub fn validate_outbound(v: &Value) -> Result<(), String> {
     if let Some(flow) = v.get("flow").and_then(Value::as_str) {
         if !["", "xtls-rprx-vision"].contains(&flow) { return Err("Неподдерживаемый flow VLESS".into()); }
     }
-    for (key, allowed) in [
-        ("tls", vec!["enabled", "server_name", "insecure", "alpn", "utls", "reality"]),
-        ("transport", vec!["type", "path", "headers", "service_name"]),
-        ("obfs", vec!["type", "password"]),
-    ] {
+    for (key, allowed) in [("tls", vec!["enabled", "server_name", "insecure", "alpn", "utls", "reality"]), ("obfs", vec!["type", "password"])] {
         if let Some(nested) = v.get(key) {
             if nested.as_object().ok_or("Некорректные параметры сервера")?.keys().any(|k| !allowed.contains(&k.as_str())) { return Err("Неподдерживаемые параметры сервера".into()); }
         }
+    }
+    if let Some(transport) = v.get("transport") {
+        let transport_type = transport["type"].as_str().ok_or("Некорректный транспорт")?;
+        let allowed: &[&str] = match transport_type {
+            "http" => &["type", "host", "path", "method", "headers", "idle_timeout", "ping_timeout"],
+            "ws" => &["type", "path", "headers", "max_early_data", "early_data_header_name"],
+            "quic" => &["type"],
+            "grpc" => &["type", "service_name", "idle_timeout", "ping_timeout", "permit_without_stream"],
+            "httpupgrade" => &["type", "host", "path", "headers"],
+            _ => return Err("Неподдерживаемый транспорт VLESS".into()),
+        };
+        if transport.as_object().ok_or("Некорректные параметры сервера")?.keys().any(|k| !allowed.contains(&k.as_str())) { return Err("Неподдерживаемые параметры сервера".into()); }
     }
     for (key, allowed) in [("utls", vec!["enabled", "fingerprint"]), ("reality", vec!["enabled", "public_key", "short_id"])] {
         if let Some(nested) = v["tls"].get(key) {
@@ -110,14 +131,14 @@ pub fn parse(body: &str, subscription_id: &str) -> Result<(Vec<Server>, ImportRe
         for line in decoded.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) { candidates.push(from_uri(line)); }
     }
     let mut servers = Vec::new();
-    let mut report = ImportReport::default();
+    let mut report = ImportReport { received: candidates.len(), ..ImportReport::default() };
     for candidate in candidates {
         match candidate {
             Ok((name, mut outbound)) => {
                 outbound.as_object_mut().unwrap().remove("tag");
                 let hash = Sha256::digest(format!("{subscription_id}:{}", outbound));
                 let id = format!("s-{:x}", hash)[..26].to_owned();
-                if servers.iter().any(|s: &Server| s.id == id) { continue; }
+                if servers.iter().any(|s: &Server| s.id == id) { report.duplicates += 1; continue; }
                 servers.push(Server { id, subscription_id: subscription_id.into(), name, protocol: outbound["type"].as_str().unwrap().into(), outbound, latency_ms: None, speed_mbps: None, available: None, last_error: None });
             },
             Err(reason) => { report.skipped += 1; *report.reasons.entry(reason).or_default() += 1; },
