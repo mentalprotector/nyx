@@ -1,6 +1,6 @@
 use crate::{config, model::*};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, path::PathBuf, process::Stdio, sync::Arc, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, path::PathBuf, process::Stdio, sync::Arc, time::{Duration, Instant}};
 use tokio::{io::AsyncReadExt, process::{Child, Command}, sync::Mutex, task::{JoinHandle, JoinSet}, time::{sleep, timeout}};
 
 #[derive(Debug)]
@@ -37,8 +37,12 @@ fn redact(message: &str, plan: &Plan) -> String {
     clean.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect()
 }
 
-pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
-const PROBE_FALLBACK_URL: &str = "https://www.google.com/generate_204";
+const PROBE_URLS: [&str; 3] = [
+    "https://www.gstatic.com/generate_204",
+    "https://cp.cloudflare.com/",
+    "https://www.google.com/generate_204",
+];
+const PROBE_HTTP_URLS: [&str; 1] = ["http://connectivitycheck.platform.hicloud.com/generate_204"];
 const PROBE_TIMEOUT_MS: &str = "8000";
 fn port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| "Нет свободного порта".into())
@@ -73,7 +77,7 @@ impl Engine {
     async fn delay(&self, id: &str) -> Result<u64, String> {
         let endpoint = format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api);
         let mut last_status = None;
-        for url in [PROBE_URL, PROBE_FALLBACK_URL] {
+        for url in PROBE_URLS {
             let response = self.client.get(&endpoint).timeout(Duration::from_secs(10)).bearer_auth(&self.secret).query(&[("url", url), ("timeout", PROBE_TIMEOUT_MS)]).send().await.map_err(|error| format!("Сервер не отвечает: {}", error.without_url()))?;
             if response.status().is_success() {
                 let result: Value = response.json().await.map_err(|error| format!("Ошибка ответа при проверке: {}", error.without_url()))?;
@@ -186,7 +190,7 @@ impl Engine {
             let client = self.client.clone(); let api = self.api; let secret = self.secret.clone();
             checks.spawn(async move {
                 let result = client.get(format!("http://127.0.0.1:{api}/proxies/{}/delay", server.id))
-                    .timeout(Duration::from_secs(10)).bearer_auth(secret).query(&[("url", PROBE_URL), ("timeout", PROBE_TIMEOUT_MS)]).send().await
+                    .timeout(Duration::from_secs(10)).bearer_auth(secret).query(&[("url", PROBE_URLS[0]), ("timeout", PROBE_TIMEOUT_MS)]).send().await
                     .map_err(|_| ())?.error_for_status().map_err(|_| ())?.json::<Value>().await.map_err(|_| ())?;
                 result["delay"].as_u64().map(|_| server.id).ok_or(())
             });
@@ -278,6 +282,37 @@ impl WinJob {
 }
 #[cfg(windows)]
 impl Drop for WinJob { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+fn probe_error_type(error: &reqwest::Error) -> &'static str {
+    let detail = error.to_string().to_ascii_lowercase();
+    if error.is_timeout() { "Проверка сервера: тайм-аут" }
+    else if detail.contains("dns") || detail.contains("resolve") || detail.contains("name or service") || detail.contains("no such host") { "Проверка сервера: DNS" }
+    else if detail.contains("tls") || detail.contains("certificate") { "Проверка сервера: TLS" }
+    else if error.is_connect() { "Проверка сервера: соединение" }
+    else { "Проверка сервера: ошибка сети" }
+}
+async fn probe_target(client: reqwest::Client, url: &'static str) -> Result<u64, String> {
+    let started = Instant::now();
+    client.head(url).send().await
+        .map(|_| started.elapsed().as_millis().max(1) as u64)
+        .map_err(|error| probe_error_type(&error).to_owned())
+}
+async fn probe_latency(socks: u16) -> Result<u64, String> {
+    let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks}")).map_err(|_| "Ошибка прокси")?;
+    let client = reqwest::Client::builder().proxy(proxy).connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Ошибка HTTP-клиента")?;
+    let mut checks = JoinSet::new();
+    for url in PROBE_URLS.into_iter().chain(PROBE_HTTP_URLS) {
+        checks.spawn(probe_target(client.clone(), url));
+    }
+    let mut errors = HashMap::<String, usize>::new();
+    while let Some(result) = checks.join_next().await {
+        match result {
+            Ok(Ok(latency)) => { checks.abort_all(); return Ok(latency); },
+            Ok(Err(error)) => *errors.entry(error).or_default() += 1,
+            Err(_) => *errors.entry("Проверка сервера: ошибка сети".into()).or_default() += 1,
+        }
+    }
+    errors.into_iter().max_by_key(|(_, count)| *count).map(|(error, _)| Err(error)).unwrap_or_else(|| Err("Проверка сервера: ошибка сети".into()))
+}
 pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: bool) -> Result<(u64, Option<f64>), EngineError> {
     let socks = port()?;
     let id = server.id.clone();
@@ -285,7 +320,7 @@ pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: boo
     engine.plan = Some(Plan { servers: vec![server], rules: vec![], settings: Settings { selected: id.clone(), ..Settings::default() } });
     let result = async {
         engine.start(Some(socks)).await?;
-        let latency = engine.delay(&id).await.map_err(EngineError::Network)?;
+        let latency = probe_latency(socks).await.map_err(EngineError::Network)?;
         let speed_value = if speed { async {
             let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks}")).map_err(|_| "Ошибка прокси")?).timeout(Duration::from_secs(25)).build().map_err(|_| "Ошибка HTTP-клиента")?;
             let start = Instant::now();

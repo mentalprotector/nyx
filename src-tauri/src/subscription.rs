@@ -7,6 +7,57 @@ use std::time::Duration;
 use url::Url;
 
 fn decode(value: &str) -> String { percent_decode_str(value).decode_utf8_lossy().into_owned() }
+fn parse_hy2_ports(value: &str) -> Result<Vec<String>, String> {
+    let mut ports = Vec::new();
+    for entry in value.split(',').map(str::trim) {
+        if entry.is_empty() { return Err("Некорректный диапазон портов Hysteria2".into()); }
+        let range = entry.split_once('-').or_else(|| entry.split_once(':'));
+        let (first, last) = match range {
+            Some((first, last)) if !last.contains(['-', ':']) => (first, last),
+            Some(_) => return Err("Некорректный диапазон портов Hysteria2".into()),
+            None => (entry, entry),
+        };
+        let first = first.parse::<u16>().ok().filter(|port| *port > 0).ok_or("Некорректный диапазон портов Hysteria2")?;
+        let last = last.parse::<u16>().ok().filter(|port| *port > 0).ok_or("Некорректный диапазон портов Hysteria2")?;
+        if first > last { return Err("Некорректный диапазон портов Hysteria2".into()); }
+        let value = format!("{first}:{last}");
+        if !ports.contains(&value) { ports.push(value); }
+    }
+    if ports.is_empty() { return Err("Некорректный диапазон портов Hysteria2".into()); }
+    Ok(ports)
+}
+fn normalize_hy2_uri(line: &str) -> Result<(String, Option<Vec<String>>, Option<u16>), String> {
+    let scheme_end = line.find("://").ok_or("Некорректная ссылка сервера")?;
+    let (prefix, rest) = line.split_at(scheme_end + 3);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    let (userinfo, host_port) = authority.rsplit_once('@').map_or((None, authority), |(user, host)| (Some(user), host));
+    let (host, port_spec) = if host_port.starts_with('[') {
+        let end = host_port.find(']').ok_or("Отсутствует адрес сервера")?;
+        let host = &host_port[..=end];
+        let rest = &host_port[end + 1..];
+        if rest.is_empty() { (host, None) }
+        else if let Some(port) = rest.strip_prefix(':') { (host, Some(port)) }
+        else { return Err("Некорректная ссылка сервера".into()); }
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.contains(':') { return Err("Некорректная ссылка сервера".into()); }
+        (host, Some(port))
+    } else { (host_port, None) };
+    if host.is_empty() { return Err("Отсутствует адрес сервера".into()); }
+
+    let is_multi_port = port_spec.is_some_and(|port| port.contains([',', '-', ':']));
+    let (port_ranges, base_port, normalized_port) = match port_spec {
+        Some(port) if is_multi_port => (Some(parse_hy2_ports(port)?), None, ":443".to_owned()),
+        Some(port) => {
+            let port = port.parse::<u16>().map_err(|_| "Некорректный порт сервера")?;
+            (None, Some(port), format!(":{port}"))
+        },
+        None => (None, Some(443), String::new()),
+    };
+    let userinfo = userinfo.map(|value| format!("{value}@")).unwrap_or_default();
+    let normalized = format!("{prefix}{userinfo}{host}{normalized_port}{suffix}");
+    Ok((normalized, port_ranges, base_port))
+}
 fn unbase64(s: &str) -> Option<String> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     [STANDARD.decode(&s), STANDARD_NO_PAD.decode(&s), URL_SAFE.decode(&s), URL_SAFE_NO_PAD.decode(&s)].into_iter().find_map(|r| r.ok().and_then(|b| String::from_utf8(b).ok()))
@@ -68,11 +119,16 @@ fn from_uri(line: &str) -> Result<(String, Value), String> {
         "tuic" => return Err("Протокол TUIC пока не поддерживается".into()),
         _ => return Err("Неподдерживаемый протокол или формат записи".into()),
     };
-    let u = Url::parse(line).map_err(|_| "Некорректная ссылка сервера")?;
+    let (uri, mut hy2_ports, hy2_base_port) = if protocol == "hysteria2" {
+        let (uri, ports, base_port) = normalize_hy2_uri(line)?;
+        (uri, ports, base_port)
+    } else { (line.to_owned(), None, None) };
+    let u = Url::parse(&uri).map_err(|_| "Некорректная ссылка сервера")?;
     let host = u.host_str().ok_or("Отсутствует адрес сервера")?;
     let q: std::collections::HashMap<String, String> = u.query_pairs().into_owned().collect();
     let get = |key: &str| q.get(key).cloned().unwrap_or_default();
-    let mut v = json!({"type": protocol, "server": host.trim_matches(['[', ']']), "server_port": u.port().unwrap_or(443)});
+    let server_port = hy2_base_port.or_else(|| u.port()).unwrap_or(443);
+    let mut v = json!({"type": protocol, "server": host.trim_matches(['[', ']']), "server_port": server_port});
     let mut tls = json!({"enabled": true});
     let sni = if get("sni").is_empty() { get("peer") } else { get("sni") };
     if !sni.is_empty() { tls["server_name"] = json!(sni); }
@@ -110,6 +166,16 @@ fn from_uri(line: &str) -> Result<(String, Value), String> {
             "" | "none" => {},
             "salamander" => { v["obfs"] = json!({"type": "salamander", "password": get("obfs-password")}); },
             _ => return Err("Неподдерживаемая обфускация Hysteria2".into()),
+        }
+        let mport = get("mport");
+        if !mport.is_empty() {
+            let mut ports = hy2_ports.take().unwrap_or_default();
+            for port in parse_hy2_ports(&mport)? { if !ports.contains(&port) { ports.push(port); } }
+            v.as_object_mut().unwrap().remove("server_port");
+            v["server_ports"] = json!(ports);
+        } else if let Some(ports) = hy2_ports {
+            v.as_object_mut().unwrap().remove("server_port");
+            v["server_ports"] = json!(ports);
         }
     }
     v["tls"] = tls;

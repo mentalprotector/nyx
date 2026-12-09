@@ -108,7 +108,13 @@
       for (const server of data.servers) {
         if (!server.last_error) continue;
         const code = server.last_error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
-        const kind = code ? `HTTP ${code}` : server.available === null ? 'ошибка запуска' : 'ошибка сети';
+        const detail = server.last_error.toLowerCase();
+        const kind = code ? `HTTP ${code}` : server.available === null ? 'ошибка запуска'
+          : detail.includes('тайм-аут') ? 'тайм-аут'
+          : detail.includes('dns') ? 'DNS'
+          : detail.includes('tls') ? 'TLS'
+          : detail.includes('соединение') ? 'ошибка соединения'
+          : 'ошибка сети';
         errorGroups.set(kind, (errorGroups.get(kind) || 0) + 1);
       }
       const errorSummary = [...errorGroups].map(([kind, count]) => `${kind}: ${count}`).join(', ');
