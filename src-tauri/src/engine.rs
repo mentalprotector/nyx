@@ -313,13 +313,35 @@ async fn probe_latency(socks: u16) -> Result<u64, String> {
     }
     errors.into_iter().max_by_key(|(_, count)| *count).map(|(error, _)| Err(error)).unwrap_or_else(|| Err("Проверка сервера: ошибка сети".into()))
 }
+fn is_local_port_conflict(error: &EngineError) -> bool {
+    match error {
+        EngineError::Startup(message) => {
+            let message = message.to_ascii_lowercase();
+            message.contains("address already in use")
+                || message.contains("only one usage of each socket address")
+                || message.contains("os error 10048")
+        },
+        EngineError::Network(_) => false,
+    }
+}
 pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: bool) -> Result<(u64, Option<f64>), EngineError> {
-    let socks = port()?;
     let id = server.id.clone();
     let mut engine = Engine::new(core, directory.clone())?;
     engine.plan = Some(Plan { servers: vec![server], rules: vec![], settings: Settings { selected: id.clone(), ..Settings::default() } });
     let result = async {
-        engine.start(Some(socks)).await?;
+        let socks = 'start: {
+            for attempt in 0..3 {
+                let socks = port()?;
+                match engine.start(Some(socks)).await {
+                    Ok(()) => break 'start socks,
+                    Err(error) if is_local_port_conflict(&error) && attempt < 2 => {
+                        sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                    },
+                    Err(error) => return Err(error),
+                }
+            }
+            return Err(EngineError::Startup("Не удалось выделить порт для проверки".into()));
+        };
         let latency = probe_latency(socks).await.map_err(EngineError::Network)?;
         let speed_value = if speed { async {
             let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks}")).map_err(|_| "Ошибка прокси")?).timeout(Duration::from_secs(25)).build().map_err(|_| "Ошибка HTTP-клиента")?;
