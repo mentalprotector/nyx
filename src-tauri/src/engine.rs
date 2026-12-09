@@ -38,7 +38,7 @@ fn redact(message: &str, plan: &Plan) -> String {
 }
 
 pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
-const PROBE_FALLBACK_URL: &str = "https://cp.cloudflare.com/generate_204";
+const PROBE_FALLBACK_URL: &str = "https://www.google.com/generate_204";
 const PROBE_TIMEOUT_MS: &str = "8000";
 fn port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| "Нет свободного порта".into())
