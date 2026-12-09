@@ -6,7 +6,7 @@
   import Icon from './Icon.svelte';
   type Settings = { auto_connect: boolean; auto_start: boolean; selected: string; route_mode: string; refresh_hours: number };
   type Server = { id: string; subscription_id: string; name: string; protocol: string; latency_ms: number | null; speed_mbps: number | null; available: boolean | null; last_error: string | null };
-  type ImportReport = { added: number; skipped: number; reasons: Record<string, number> };
+  type ImportReport = { received: number; added: number; skipped: number; duplicates: number; reasons: Record<string, number> };
   type Subscription = { id: string; name: string; count: number; updated_at: number; import: ImportReport };
   type Rule = { id: string; kind: string; value: string; action: string };
   type Snapshot = { subscriptions: Subscription[]; servers: Server[]; rules: Rule[]; settings: Settings; pending: boolean; testing: boolean };
@@ -25,6 +25,14 @@
   $: visible = data.servers.filter(s => (!filter || s.subscription_id === filter) && s.name.toLowerCase().includes(query.toLowerCase()));
   $: currentName = data.servers.find(s => s.id === status.server)?.name || '';
   function message(text: string, error = false) { notice = text; noticeError = error; }
+  function importSummary(report: ImportReport) {
+    const received = report.received || report.added + report.skipped + report.duplicates;
+    return `Получено ${received} · Принято ${report.added} · Пропущено ${report.skipped} · Повторы ${report.duplicates}`;
+  }
+  function cleanError(error: unknown, fallback: string) {
+    const status = String(error).match(/\bHTTP\s+(\d{3})\b/i);
+    return status ? `HTTP ${status[1]}` : fallback;
+  }
   async function reload() { data = await invoke<Snapshot>('snapshot'); if (!settingsDirty) settings = { ...data.settings }; }
   async function perform(key: string, action: () => Promise<void>) {
     if (busy) return;
@@ -56,7 +64,7 @@
     const ok = await perform('modal', async () => {
       if (modalKind === 'subscription') {
         const report = await invoke<ImportReport>('add_subscription', { name: modalName, url: modalUrl });
-        if (report.skipped) message(`Добавлено: ${report.added} · Пропущено: ${report.skipped}`);
+        if (report.skipped || report.duplicates) message(importSummary(report));
       } else if (modalKind === 'rename') { await invoke('edit_subscription', { id: modalId, name: modalName, remove: false }); }
       else if (modalKind === 'delete-subscription') { await invoke('edit_subscription', { id: modalId, name: null, remove: true }); if (filter === modalId) filter = ''; }
       else if (modalKind === 'rule') {
@@ -68,27 +76,43 @@
     });
     if (ok) modal.close();
   }
-  async function update(id: string) { await perform(id, async () => { const report = await invoke<ImportReport>('update_subscription', { id }); await reload(); if (report.skipped) message(`Обновлено: ${report.added} · Пропущено: ${report.skipped}`); }); }
+  async function update(id: string) { await perform(id, async () => { const report = await invoke<ImportReport>('update_subscription', { id }); await reload(); message(importSummary(report)); }); }
   async function refreshAndCheck() {
     await perform('refresh-check', async () => {
       const failures: string[] = [];
-      let updated = 0, checked = 0;
-      for (const sub of data.subscriptions) {
+      let updated = 0, checked = 0, received = 0, imported = 0, skipped = 0, duplicates = 0;
+      await reload();
+      const subscriptions = [...data.subscriptions];
+      for (const [index, sub] of subscriptions.entries()) {
         try {
-          await invoke<ImportReport>('update_subscription', { id: sub.id });
+          const report = await invoke<ImportReport>('update_subscription', { id: sub.id });
           updated++;
+          received += report.received || report.added + report.skipped + report.duplicates;
+          imported += report.added;
+          skipped += report.skipped;
+          duplicates += report.duplicates;
           await reload();
-          const ids = data.servers.filter(server => server.subscription_id === sub.id).map(server => server.id);
-          if (ids.length) {
-            checked += ids.length;
-            try {
-              await invoke('test_servers', { ids, speed: false });
-            } catch (error) { failures.push(`${sub.name}: проверка — ${String(error)}`); }
-          }
-        } catch (error) { failures.push(`${sub.name}: обновление — ${String(error)}`); }
+        } catch (error) { failures.push(`Подписка ${index + 1}: обновление — ${cleanError(error, 'ошибка сети')}`); }
+        const ids = data.servers.filter(server => server.subscription_id === sub.id).map(server => server.id);
+        if (ids.length) {
+          checked += ids.length;
+          try { await invoke('test_servers', { ids, speed: false }); }
+          catch (error) { failures.push(`Подписка ${index + 1}: проверка — ${cleanError(error, 'ошибка проверки')}`); }
+        }
       }
       await reload();
-      const summary = `Обновлено подписок: ${updated} · Проверено серверов: ${checked}`;
+      const available = data.servers.filter(server => server.available === true).length;
+      const unavailable = data.servers.filter(server => server.available === false).length;
+      const untested = data.servers.filter(server => server.available === null).length;
+      const errorGroups = new Map<string, number>();
+      for (const server of data.servers) {
+        if (!server.last_error) continue;
+        const code = server.last_error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
+        const kind = code ? `HTTP ${code}` : server.available === null ? 'ошибка запуска' : 'ошибка сети';
+        errorGroups.set(kind, (errorGroups.get(kind) || 0) + 1);
+      }
+      const errorSummary = [...errorGroups].map(([kind, count]) => `${kind}: ${count}`).join(', ');
+      const summary = `Подписок обновлено: ${updated}/${subscriptions.length} · Получено: ${received} · Принято: ${imported} · Пропущено: ${skipped} · Повторы: ${duplicates} · Проверено: ${checked} · Доступно: ${available} · Недоступно: ${unavailable} · Без результата: ${untested}${errorSummary ? ` · Ошибки: ${errorSummary}` : ''}`;
       message(failures.length ? `${summary}. ${failures.join('; ')}` : summary, failures.length > 0);
     });
   }
@@ -166,7 +190,7 @@
           </tr>{/each}
         </tbody></table></div>{/if}
       {:else if page === 'subscriptions'}
-        <div class="subscription-list">{#each data.subscriptions as sub}<div class="subscription-row"><div><strong>{sub.name}</strong><div class="metadata">{sub.count} серверов <span>·</span> {date(sub.updated_at)}</div>{#if sub.import.skipped}<details class="import-details"><summary>Пропущено: {sub.import.skipped}</summary>{#each Object.entries(sub.import.reasons) as [reason, count]}<div>{reason}: {count}</div>{/each}</details>{/if}</div><div class="row-actions"><button class="icon-button" title="Обновить" aria-label={`Обновить ${sub.name}`} disabled={!!busy} onclick={() => update(sub.id)}><Icon name="refresh"/></button><button class="icon-button" title="Переименовать" aria-label={`Переименовать ${sub.name}`} disabled={!!busy} onclick={() => open('rename', sub.id, sub.name)}><Icon name="edit"/></button><button class="icon-button danger" title="Удалить" aria-label={`Удалить ${sub.name}`} disabled={!!busy} onclick={() => open('delete-subscription', sub.id, sub.name)}><Icon name="trash"/></button></div></div>{/each}</div>
+        <div class="subscription-list">{#each data.subscriptions as sub}<div class="subscription-row"><div><strong>{sub.name}</strong><div class="metadata">{sub.count} серверов <span>·</span> {date(sub.updated_at)}</div><div class="metadata">{importSummary(sub.import)}</div>{#if sub.import.skipped}<details class="import-details"><summary>Причины пропуска</summary>{#each Object.entries(sub.import.reasons) as [reason, count]}<div>{reason}: {count}</div>{/each}</details>{/if}</div><div class="row-actions"><button class="icon-button" title="Обновить" aria-label={`Обновить ${sub.name}`} disabled={!!busy} onclick={() => update(sub.id)}><Icon name="refresh"/></button><button class="icon-button" title="Переименовать" aria-label={`Переименовать ${sub.name}`} disabled={!!busy} onclick={() => open('rename', sub.id, sub.name)}><Icon name="edit"/></button><button class="icon-button danger" title="Удалить" aria-label={`Удалить ${sub.name}`} disabled={!!busy} onclick={() => open('delete-subscription', sub.id, sub.name)}><Icon name="trash"/></button></div></div>{/each}</div>
       {:else if page === 'rules'}
         <div class="mode-row"><span>По умолчанию</span><select aria-label="Маршрутизация по умолчанию" value={data.settings.route_mode} disabled={!!busy} onchange={e => perform('mode', async () => { await invoke('save_settings', { settings: { ...data.settings, route_mode: e.currentTarget.value } }); await reload(); })}><option value="all">Через VPN</option><option value="selected">Напрямую</option></select></div>
         <div class="rule-list">{#each data.rules as rule, i}<div class="rule-row"><span class="rule-index">{i + 1}</span><div class="rule-main"><span class="rule-value">{rule.value}</span><small>{rule.kind === 'domain' ? 'Домен' : rule.kind === 'ip' ? 'IP / подсеть' : 'Приложение'}</small></div><span class="rule-action" class:blocked={rule.action === 'block'}>{rule.action === 'direct' ? 'Напрямую' : rule.action === 'proxy' ? 'VPN' : 'Блокировать'}</span><div class="row-actions"><button class="icon-button" aria-label="Выше" disabled={i === 0 || !!busy} onclick={() => moveRule(i, -1)}><Icon name="up" size={15}/></button><button class="icon-button" aria-label="Ниже" disabled={i === data.rules.length - 1 || !!busy} onclick={() => moveRule(i, 1)}><Icon name="down" size={15}/></button><button class="icon-button" aria-label="Изменить правило" disabled={!!busy} onclick={() => open('rule', rule.id)}><Icon name="edit" size={15}/></button><button class="icon-button danger" aria-label="Удалить правило" disabled={!!busy} onclick={() => changeRules(data.rules.filter(r => r.id !== rule.id))}><Icon name="trash" size={15}/></button></div></div>{/each}</div>

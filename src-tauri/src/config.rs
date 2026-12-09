@@ -21,8 +21,8 @@ pub fn generate(plan: &Plan, api_port: u16, secret: &str, socks_port: Option<u16
         plan.settings.selected.clone()
     };
     outbounds.push(json!({"type": "selector", "tag": "proxy", "outbounds": ids, "default": selected, "interrupt_exist_connections": false}));
-    let mut rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
-    let mut dns_rules = Vec::new();
+    let mut rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"}), json!({"process_name": ["relay.exe"], "action": "route", "outbound": "direct"})];
+    let mut dns_rules = vec![json!({"process_name": ["relay.exe"], "server": "local"})];
     for rule in &plan.rules {
         validate_rule(rule)?;
         let field = match rule.kind.as_str() { "domain" => "domain_suffix", "ip" => "ip_cidr", _ => "process_path" };

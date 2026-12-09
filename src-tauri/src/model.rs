@@ -15,7 +15,14 @@ pub struct Server {
     pub last_error: Option<String>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
-pub struct ImportReport { pub added: usize, pub skipped: usize, pub reasons: std::collections::BTreeMap<String, usize> }
+#[serde(default)]
+pub struct ImportReport {
+    pub received: usize,
+    pub added: usize,
+    pub skipped: usize,
+    pub duplicates: usize,
+    pub reasons: std::collections::BTreeMap<String, usize>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: String, pub name: String, pub url: String, pub updated_at: u64,
