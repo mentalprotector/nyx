@@ -16,6 +16,7 @@
   let status: Status = { phase: 'disconnected', server: null, error: null, service_ready: false, retry_in: 0, version: '' };
   let appVersion = '';
   let ready = false, busy = '', notice = '', noticeError = false, page = 'servers', query = '', filter = '', settingsDirty = false;
+  let sortBy: 'latency' | 'speed' | '' = '', sortDirection: 'asc' | 'desc' = 'asc';
   let settings = { ...defaults }, logs: [number, string][] = [];
   let modal: HTMLDialogElement, modalKind = '', modalId = '', modalName = '', modalUrl = '', modalValue = '', ruleKind = 'domain', ruleAction = 'direct';
   const pages = [{ id: 'servers', name: 'Серверы' }, { id: 'subscriptions', name: 'Подписки' }, { id: 'rules', name: 'Правила' }, { id: 'settings', name: 'Настройки' }, { id: 'logs', name: 'Журнал' }];
@@ -23,6 +24,14 @@
   $: active = ['connected', 'connecting', 'reconnecting'].includes(status.phase);
   $: serviceOutdated = !!appVersion && status.service_ready && status.version !== appVersion;
   $: visible = data.servers.filter(s => (!filter || s.subscription_id === filter) && s.name.toLowerCase().includes(query.toLowerCase()));
+  $: sortedVisible = sortBy ? [...visible].sort((a, b) => {
+    const left = sortBy === 'latency' ? a.latency_ms : a.speed_mbps;
+    const right = sortBy === 'latency' ? b.latency_ms : b.speed_mbps;
+    if (left === null) return right === null ? 0 : 1;
+    if (right === null) return -1;
+    const order = left - right;
+    return sortDirection === 'asc' ? order : -order;
+  }) : visible;
   $: currentName = data.servers.find(s => s.id === status.server)?.name || '';
   function message(text: string, error = false) { notice = text; noticeError = error; }
   async function reload() { data = await invoke<Snapshot>('snapshot'); if (!settingsDirty) settings = { ...data.settings }; }
@@ -44,6 +53,10 @@
   }
   async function choose(id: string) {
     await perform('selection', async () => { await invoke('save_settings', { settings: { ...data.settings, selected: id } }); await reload(); });
+  }
+  function sortServers(by: 'latency' | 'speed') {
+    if (sortBy === by) sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
+    else { sortBy = by; sortDirection = by === 'latency' ? 'asc' : 'desc'; }
   }
   function open(kind: string, id = '', name = '', value = '') {
     modalKind = kind; modalId = id; modalName = name; modalUrl = ''; modalValue = value;
@@ -135,9 +148,6 @@
     <header>
       <div class="connection-info"><div class="eyebrow">{phases[status.phase] || 'Отключено'}{status.retry_in ? ` · ${status.retry_in} с` : ''}</div><div class="connection-name">{status.phase === 'connected' ? currentName || 'VPN' : 'Relay'}</div></div>
       <div class="connection-controls">
-        <select aria-label="Сервер" value={data.settings.selected} onchange={e => choose(e.currentTarget.value)} disabled={!ready || !!busy}>
-          <option value="auto">Автовыбор</option>{#each data.subscriptions as sub}<optgroup label={sub.name}>{#each data.servers.filter(s => s.subscription_id === sub.id) as server}<option value={server.id}>{server.name}</option>{/each}</optgroup>{/each}
-        </select>
         <button class="power" class:enabled={active} disabled={!ready || !!busy || (!active && (!data.servers.length || !status.service_ready || serviceOutdated))} onclick={connect} aria-label={active ? 'Отключить' : 'Подключить'} title={active ? 'Отключить' : 'Подключить'}><Icon name="power" size={23}/></button>
       </div>
     </header>
@@ -158,9 +168,13 @@
       {#if page === 'servers'}
         <div class="toolbar"><input class="search" aria-label="Поиск серверов" placeholder="Поиск" bind:value={query}/><select aria-label="Подписка" bind:value={filter}><option value="">Все подписки</option>{#each data.subscriptions as sub}<option value={sub.id}>{sub.name}</option>{/each}</select><button disabled={!visible.length || data.testing || !!busy} onclick={() => test(visible.map(s => s.id))}><Icon name="test" size={16}/>{data.testing ? 'Проверка…' : 'Проверить'}</button></div>
         {#if !data.servers.length}<div class="empty"><button onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить подписку</button></div>{:else}
-        <div class="table-wrap"><table><thead><tr><th>Сервер</th><th>Протокол</th><th class="numeric">Задержка</th><th class="numeric">Мбит/с</th><th></th></tr></thead><tbody>
-          {#each visible as server}<tr class:selected={data.settings.selected === server.id}>
-            <td><button class="server-name" onclick={() => choose(server.id)} disabled={!!busy}><span class="dot" class:online={server.available === true} class:offline={server.available === false}></span><span>{server.name}</span>{#if status.server === server.id && active}<Icon name="check" size={14}/>{/if}</button></td>
+        <div class="table-wrap"><table><thead><tr><th>Сервер</th><th>Протокол</th><th class="numeric" aria-sort={sortBy === 'latency' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}><button class="sort-button" class:active={sortBy === 'latency'} onclick={() => sortServers('latency')}>Задержка{#if sortBy === 'latency'} <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>{/if}</button></th><th class="numeric" aria-sort={sortBy === 'speed' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}><button class="sort-button" class:active={sortBy === 'speed'} onclick={() => sortServers('speed')}>Мбит/с{#if sortBy === 'speed'} <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>{/if}</button></th><th></th></tr></thead><tbody>
+          <tr class:auto-option class:selected={data.settings.selected === 'auto'}>
+            <td><button class="server-name" aria-pressed={data.settings.selected === 'auto'} onclick={() => choose('auto')} disabled={!ready || !!busy}><span class="auto-mark" aria-hidden="true"><Icon name="servers" size={14}/></span><span class="auto-label"><span>Автовыбор</span><small>По результатам проверок</small></span>{#if data.settings.selected === 'auto'}<Icon name="check" size={14}/>{/if}</button></td>
+            <td><span class="protocol">Автоматически</span></td><td class="numeric">—</td><td class="numeric">—</td><td></td>
+          </tr>
+          {#each sortedVisible as server}<tr class:selected={data.settings.selected === server.id}>
+            <td><button class="server-name" aria-pressed={data.settings.selected === server.id} onclick={() => choose(server.id)} disabled={!ready || !!busy}><span class="dot" class:online={server.available === true} class:offline={server.available === false}></span><span>{server.name}</span>{#if status.server === server.id && active}<Icon name="check" size={14}/>{/if}</button></td>
             <td><span class="protocol">{server.protocol === 'vless' ? 'VLESS' : 'HY2'}</span></td><td class="numeric" title={server.last_error || ''}>{server.latency_ms !== null ? `${server.latency_ms} мс` : server.available === false ? 'Недоступен' : server.last_error ? 'Ошибка запуска' : '—'}</td><td class="numeric">{server.speed_mbps?.toFixed(1) || '—'}</td>
             <td><div class="row-actions"><button class="icon-button" aria-label={`Проверить ${server.name}`} title="Проверить" disabled={data.testing || !!busy} onclick={() => test([server.id])}><Icon name="test" size={16}/></button><button class="icon-button" aria-label={`Измерить скорость ${server.name}, загрузка 10 МБ`} title="Скорость · 10 МБ" disabled={data.testing || !!busy} onclick={() => test([server.id], true)}><Icon name="speed" size={16}/></button></div></td>
           </tr>{/each}
