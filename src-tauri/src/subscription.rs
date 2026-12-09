@@ -131,7 +131,14 @@ pub async fn fetch(url: &str, id: &str) -> Result<(Vec<Server>, ImportReport), S
     let u = Url::parse(url).map_err(|_| "Некорректный URL подписки")?;
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() { return Err("Нужен HTTPS URL подписки".into()); }
     let client = reqwest::Client::builder().https_only(true).user_agent("sing-box/Relay").connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build().map_err(|_| "Ошибка HTTP-клиента")?;
-    let mut response = client.get(u).send().await.map_err(|error| format!("Подписка недоступна: {}", error.without_url()))?;
+    let mut response = match client.get(u.clone()).send().await {
+        Ok(response) => response,
+        Err(error) if error.is_connect() || error.is_timeout() || error.is_request() => {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            client.get(u).send().await.map_err(|retry_error| format!("Подписка недоступна: {}", retry_error.without_url()))?
+        },
+        Err(error) => return Err(format!("Подписка недоступна: {}", error.without_url())),
+    };
     if !response.status().is_success() { return Err(format!("Подписка: HTTP {}", response.status().as_u16())); }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "Ошибка загрузки подписки")? {
