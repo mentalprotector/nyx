@@ -69,7 +69,9 @@ impl Engine {
         Ok(())
     }
     async fn delay(&self, id: &str) -> Result<u64, String> {
-        let result: Value = self.client.get(format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api)).bearer_auth(&self.secret).query(&[("url", PROBE_URL), ("timeout", "3500")]).send().await.map_err(|_| "Сервер не отвечает")?.error_for_status().map_err(|_| "Нет доступа через сервер")?.json().await.map_err(|_| "Ошибка проверки сервера")?;
+        let response = self.client.get(format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api)).bearer_auth(&self.secret).query(&[("url", PROBE_URL), ("timeout", "3500")]).send().await.map_err(|error| format!("Сервер не отвечает: {}", error.without_url()))?;
+        if !response.status().is_success() { return Err(format!("Проверка сервера: HTTP {}", response.status().as_u16())); }
+        let result: Value = response.json().await.map_err(|error| format!("Ошибка ответа при проверке: {}", error.without_url()))?;
         result["delay"].as_u64().ok_or("Нет доступа через сервер".into())
     }
     pub async fn connect(&mut self, plan: Plan) -> Result<Status, String> {
