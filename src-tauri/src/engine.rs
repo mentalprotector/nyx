@@ -38,6 +38,7 @@ fn redact(message: &str, plan: &Plan) -> String {
 }
 
 pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+const PROBE_FALLBACK_URL: &str = "https://cp.cloudflare.com/generate_204";
 fn port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| "Нет свободного порта".into())
 }
@@ -69,10 +70,21 @@ impl Engine {
         Ok(())
     }
     async fn delay(&self, id: &str) -> Result<u64, String> {
-        let response = self.client.get(format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api)).bearer_auth(&self.secret).query(&[("url", PROBE_URL), ("timeout", "3500")]).send().await.map_err(|error| format!("Сервер не отвечает: {}", error.without_url()))?;
-        if !response.status().is_success() { return Err(format!("Проверка сервера: HTTP {}", response.status().as_u16())); }
-        let result: Value = response.json().await.map_err(|error| format!("Ошибка ответа при проверке: {}", error.without_url()))?;
-        result["delay"].as_u64().ok_or("Нет доступа через сервер".into())
+        let endpoint = format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api);
+        let mut last_status = None;
+        for url in [PROBE_URL, PROBE_FALLBACK_URL] {
+            let response = self.client.get(&endpoint).bearer_auth(&self.secret).query(&[("url", url), ("timeout", "3500")]).send().await.map_err(|error| format!("Сервер не отвечает: {}", error.without_url()))?;
+            if response.status().is_success() {
+                let result: Value = response.json().await.map_err(|error| format!("Ошибка ответа при проверке: {}", error.without_url()))?;
+                return result["delay"].as_u64().ok_or("Нет доступа через сервер".into());
+            }
+            let status = response.status();
+            if status.as_u16() != 503 && status.as_u16() != 504 {
+                return Err(format!("Проверка сервера: HTTP {}", status.as_u16()));
+            }
+            last_status = Some(status.as_u16());
+        }
+        Err(format!("Проверка сервера: HTTP {}", last_status.unwrap_or(504)))
     }
     pub async fn connect(&mut self, plan: Plan) -> Result<Status, String> {
         if !self.core.is_file() { return Err("Не найден sing-box.exe".into()); }
