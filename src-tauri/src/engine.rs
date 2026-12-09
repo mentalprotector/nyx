@@ -39,6 +39,7 @@ fn redact(message: &str, plan: &Plan) -> String {
 
 pub const PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 const PROBE_FALLBACK_URL: &str = "https://cp.cloudflare.com/generate_204";
+const PROBE_TIMEOUT_MS: &str = "8000";
 fn port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| "Нет свободного порта".into())
 }
@@ -73,7 +74,7 @@ impl Engine {
         let endpoint = format!("http://127.0.0.1:{}/proxies/{id}/delay", self.api);
         let mut last_status = None;
         for url in [PROBE_URL, PROBE_FALLBACK_URL] {
-            let response = self.client.get(&endpoint).bearer_auth(&self.secret).query(&[("url", url), ("timeout", "3500")]).send().await.map_err(|error| format!("Сервер не отвечает: {}", error.without_url()))?;
+            let response = self.client.get(&endpoint).timeout(Duration::from_secs(10)).bearer_auth(&self.secret).query(&[("url", url), ("timeout", PROBE_TIMEOUT_MS)]).send().await.map_err(|error| format!("Сервер не отвечает: {}", error.without_url()))?;
             if response.status().is_success() {
                 let result: Value = response.json().await.map_err(|error| format!("Ошибка ответа при проверке: {}", error.without_url()))?;
                 return result["delay"].as_u64().ok_or("Нет доступа через сервер".into());
@@ -185,7 +186,7 @@ impl Engine {
             let client = self.client.clone(); let api = self.api; let secret = self.secret.clone();
             checks.spawn(async move {
                 let result = client.get(format!("http://127.0.0.1:{api}/proxies/{}/delay", server.id))
-                    .bearer_auth(secret).query(&[("url", PROBE_URL), ("timeout", "3500")]).send().await
+                    .timeout(Duration::from_secs(10)).bearer_auth(secret).query(&[("url", PROBE_URL), ("timeout", PROBE_TIMEOUT_MS)]).send().await
                     .map_err(|_| ())?.error_for_status().map_err(|_| ())?.json::<Value>().await.map_err(|_| ())?;
                 result["delay"].as_u64().map(|_| server.id).ok_or(())
             });
