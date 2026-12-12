@@ -112,10 +112,17 @@ mod windows {
         let engine = Arc::new(Mutex::new(engine::Engine::new(dir.join("sing-box.exe"), dir.join("runtime"))?));
         let snapshot = Arc::new(Mutex::new(engine.lock().await.status.clone()));
         let monitor_engine = engine.clone(); let monitor_snapshot = snapshot.clone(); let mut monitor_stop = stop.clone();
+        let interrupt = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let monitor_interrupt = interrupt.clone();
+        let monitor_wake = wake.clone();
         let monitor = tokio::spawn(async move {
             loop {
-                tokio::select! { _ = monitor_stop.changed() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
-                let mut e = monitor_engine.lock().await; e.tick().await; *monitor_snapshot.lock().await = e.status.clone();
+                tokio::select! { _ = monitor_stop.changed() => break, _ = monitor_wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+                let cancelled = monitor_interrupt.notified();
+                let Ok(mut e) = monitor_engine.try_lock() else { continue; };
+                e.tick(cancelled).await;
+                *monitor_snapshot.lock().await = e.status.clone();
             }
         });
         let mut listener = pipe(sid, true)?;
@@ -123,19 +130,23 @@ mod windows {
             tokio::select! { _ = stop.changed() => break, result = listener.connect() => { result.map_err(|_| "Ошибка подключения канала")?; } }
             let mut stream = listener; listener = pipe(sid, false)?;
             let e = engine.clone(); let state = snapshot.clone();
+            let interrupt = interrupt.clone(); let wake = wake.clone();
             tokio::spawn(async move {
                 let request = tokio::time::timeout(Duration::from_secs(10), ipc::read::<model::Request, _>(&mut stream)).await;
                 let Ok(Ok(request)) = request else { return; };
                 let error = match request {
                     model::Request::Status => None,
                     model::Request::Disconnect => {
+                        interrupt.notify_waiters();
                         let mut engine = e.lock().await; engine.disconnect().await; *state.lock().await = engine.status.clone(); None
                     },
                     model::Request::Connect(plan) => {
                         state.lock().await.phase = "connecting".into();
                         let mut engine = e.lock().await;
                         let result = engine.connect(plan).await;
-                        *state.lock().await = engine.status.clone(); result.err()
+                        *state.lock().await = engine.status.clone();
+                        if result.is_ok() { wake.notify_one(); }
+                        result.err()
                     },
                 };
                 let reply = model::Reply { status: state.lock().await.clone(), error };

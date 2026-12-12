@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 struct AppState {
     data: Mutex<Data>, path: PathBuf, resources: PathBuf,
     logs: Mutex<Vec<(u64, String)>>, pending: AtomicBool, operation: Mutex<()>,
+    status_changed: tokio::sync::Notify,
     testing: AtomicBool, quitting: AtomicBool,
 }
 impl AppState {
@@ -115,13 +116,26 @@ fn icon(phase: &str) -> tauri::image::Image<'static> {
     } }
     tauri::image::Image::new_owned(rgba, 32, 32)
 }
-fn show(app: &tauri::AppHandle) { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
-fn tray_menu(app: &tauri::AppHandle, status: &Status, data: &Data) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+fn show(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        if window.is_minimized().unwrap_or(false) { let _ = window.unminimize(); }
+        let _ = window.set_focus();
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd.0 as _); }
+        }
+    }
+}
+fn toggle_label(status: &Status) -> &'static str {
+    if matches!(status.phase.as_str(), "connected" | "connecting" | "reconnecting") { "Отключить" } else { "Подключить" }
+}
+fn tray_menu(app: &tauri::AppHandle, status: &Status, data: &Data) -> tauri::Result<(tauri::menu::Menu<tauri::Wry>, tauri::menu::MenuItem<tauri::Wry>)> {
     use tauri::menu::{Menu, MenuItem, CheckMenuItem, Submenu};
     let menu = Menu::new(app)?;
     menu.append(&MenuItem::with_id(app, "open", "Открыть", true, None::<&str>)?)?;
-    let active = ["connected", "connecting", "reconnecting"].contains(&status.phase.as_str());
-    menu.append(&MenuItem::with_id(app, "toggle", if active { "Отключить" } else { "Подключить" }, true, None::<&str>)?)?;
+    let toggle = MenuItem::with_id(app, "toggle", toggle_label(status), true, None::<&str>)?;
+    menu.append(&toggle)?;
     let servers = Submenu::new(app, "Сервер", true)?;
     servers.append(&CheckMenuItem::with_id(app, "server:auto", "Автовыбор", true, data.settings.selected == "auto", None::<&str>)?)?;
     for sub in &data.subscriptions {
@@ -133,7 +147,7 @@ fn tray_menu(app: &tauri::AppHandle, status: &Status, data: &Data) -> tauri::Res
     }
     menu.append(&servers)?;
     menu.append(&MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?)?;
-    Ok(menu)
+    Ok((menu, toggle))
 }
 async fn connection(app: &tauri::AppHandle, enabled: bool) -> Result<Status, String> {
     let state = app.state::<AppState>();
@@ -144,6 +158,7 @@ async fn connection(app: &tauri::AppHandle, enabled: bool) -> Result<Status, Str
         let d = state.data.lock().await; Request::Connect(Plan::from(&*d))
     } else { Request::Disconnect };
     let result = ipc::call(request).await;
+    state.status_changed.notify_one();
     match &result {
         Ok(_) => { state.pending.store(false, Ordering::Relaxed); state.log(if enabled { "Подключено" } else { "Отключено" }.into()).await; },
         Err(error) => state.log(error.clone()).await,
@@ -218,8 +233,8 @@ fn main() {
             if let Some(error) = error { return Err(std::io::Error::other(error).into()); }
             let res = resources(app.handle()).map_err(std::io::Error::other)?;
             let auto_connect = data.settings.auto_connect;
-            app.manage(AppState { data: Mutex::new(data), path, resources: res, logs: Mutex::new(vec![]), pending: AtomicBool::new(false), operation: Mutex::new(()), testing: AtomicBool::new(false), quitting: AtomicBool::new(false) });
-            let menu = tauri::async_runtime::block_on(async { tray_menu(app.handle(), &Status::default(), &*app.state::<AppState>().data.lock().await) })?;
+            app.manage(AppState { data: Mutex::new(data), path, resources: res, logs: Mutex::new(vec![]), pending: AtomicBool::new(false), operation: Mutex::new(()), status_changed: tokio::sync::Notify::new(), testing: AtomicBool::new(false), quitting: AtomicBool::new(false) });
+            let (menu, mut toggle) = tauri::async_runtime::block_on(async { tray_menu(app.handle(), &Status::default(), &*app.state::<AppState>().data.lock().await) })?;
             tauri::tray::TrayIconBuilder::with_id("relay").icon(icon("disconnected")).tooltip("Relay · Отключено").menu(&menu).show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| { if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event { show(tray.app_handle()); } })
                 .on_menu_event(|app, event| { match event.id.as_ref() {
@@ -267,12 +282,17 @@ fn main() {
                 let mut menu_key = String::new();
                 loop {
                     let status = ipc::call(Request::Status).await.unwrap_or_else(|_| Status { phase: "disconnected".into(), service_ready: false, ..Status::default() });
+                    let _ = handle.emit("status", &status);
+                    if toggle_label(&status) != toggle_label(&previous) {
+                        let _ = toggle.set_text(toggle_label(&status));
+                    }
                     {
                         let state = handle.state::<AppState>(); let data = state.data.lock().await;
-                        let key = format!("{}:{}:{}:{}", status.phase, data.settings.selected, data.subscriptions.iter().map(|s| format!("{}:{}", s.id, s.name)).collect::<Vec<_>>().join("|"), data.servers.iter().map(|s| format!("{}:{}", s.id, s.name)).collect::<Vec<_>>().join("|"));
+                        let key = format!("{}:{}:{}", data.settings.selected, data.subscriptions.iter().map(|s| format!("{}:{}", s.id, s.name)).collect::<Vec<_>>().join("|"), data.servers.iter().map(|s| format!("{}:{}", s.id, s.name)).collect::<Vec<_>>().join("|"));
                         if menu_key != key {
-                            if let (Some(tray), Ok(menu)) = (handle.tray_by_id("relay"), tray_menu(&handle, &status, &data)) { let _ = tray.set_menu(Some(menu)); }
-                            menu_key = key;
+                            if let (Some(tray), Ok((menu, item))) = (handle.tray_by_id("relay"), tray_menu(&handle, &status, &data)) {
+                                if tray.set_menu(Some(menu)).is_ok() { toggle = item; menu_key = key; }
+                            }
                         }
                     }
                     if status != previous {
@@ -282,8 +302,12 @@ fn main() {
                         if let Some(error) = &status.error { if previous.error.as_ref() != Some(error) { handle.state::<AppState>().log(error.clone()).await; } }
                         previous = status.clone();
                     }
-                    let _ = handle.emit("status", &status);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let interval = if status.phase == "connecting" { 150 } else { 1000 };
+                    let state = handle.state::<AppState>();
+                    tokio::select! {
+                        _ = state.status_changed.notified() => {},
+                        _ = tokio::time::sleep(Duration::from_millis(interval)) => {},
+                    }
                 }
             });
             let handle = app.handle().clone();

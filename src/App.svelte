@@ -20,7 +20,7 @@
   let settings = { ...defaults }, logs: [number, string][] = [];
   let modal: HTMLDialogElement, modalKind = '', modalId = '', modalName = '', modalUrl = '', modalValue = '', ruleKind = 'domain', ruleAction = 'direct';
   const pages = [{ id: 'servers', name: 'Серверы' }, { id: 'subscriptions', name: 'Подписки' }, { id: 'rules', name: 'Правила' }, { id: 'settings', name: 'Настройки' }, { id: 'logs', name: 'Журнал' }];
-  const phases: Record<string, string> = { disconnected: 'Отключено', connecting: 'Подключение', connected: 'Подключено', reconnecting: 'Переподключение', error: 'Ошибка' };
+  const phases: Record<string, string> = { disconnected: 'Отключено', disconnecting: 'Отключение', connecting: 'Подключение', connected: 'Подключено', reconnecting: 'Переподключение', error: 'Ошибка' };
   $: active = ['connected', 'connecting', 'reconnecting'].includes(status.phase);
   $: serviceOutdated = !!appVersion && status.service_ready && status.version !== appVersion;
   $: visible = data.servers.filter(s => (!filter || s.subscription_id === filter) && s.name.toLowerCase().includes(query.toLowerCase()));
@@ -43,7 +43,7 @@
   async function connect() {
     await perform('connection', async () => {
       const previous = status;
-      status = { ...status, phase: active ? 'disconnected' : 'connecting', error: null };
+      status = { ...status, phase: active ? 'disconnecting' : 'connecting', retry_in: 0, error: null };
       try {
         status = await invoke<Status>('set_connection', { enabled: !['connected', 'connecting', 'reconnecting'].includes(previous.phase) });
         data = { ...data, pending: false };

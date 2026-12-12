@@ -155,12 +155,11 @@ impl Engine {
                     let detail = redact(String::from_utf8_lossy(&bytes).trim(), self.plan.as_ref().unwrap());
                     return Err(if detail.is_empty() { format!("Ядро завершилось с кодом {exit}") } else { format!("Ошибка запуска ядра: {detail}") });
                 }
-                if self.api_get("/version").await.is_ok() { return Ok(()); }
-                sleep(Duration::from_millis(120)).await;
+                if let Ok(Ok(proxy)) = timeout(Duration::from_millis(200), self.api_get("/proxies/proxy")).await { return Ok(proxy); }
+                sleep(Duration::from_millis(40)).await;
             }
         }).await.map_err(|_| "Ядро не запустилось за 8 секунд".to_string()).and_then(|r| r);
-        if let Err(error) = readiness { self.stop_child().await; return Err(EngineError::Startup(error)); }
-        let current = self.api_get("/proxies/proxy").await?;
+        let current = readiness.map_err(EngineError::Startup)?;
         self.status.server = current["now"].as_str().map(str::to_owned);
         if socks.is_none() {
             self.status.server.clone().ok_or("Не выбран сервер")?;
@@ -205,7 +204,7 @@ impl Engine {
         self.retry_at = now() + seconds;
         self.status.phase = "reconnecting".into(); self.status.error = Some(error); self.status.retry_in = seconds;
     }
-    pub async fn tick(&mut self) {
+    pub async fn tick(&mut self, cancelled: impl std::future::Future<Output = ()>) {
         if !self.wanted { return; }
         if self.child.is_none() {
             self.status.retry_in = self.retry_at.saturating_sub(now());
@@ -217,27 +216,31 @@ impl Engine {
         let exited = self.child.as_mut().unwrap().try_wait().map(|s| s.is_some()).unwrap_or(true);
         if exited { self.stop_child().await; self.retry("Ядро завершилось".into()); return; }
         if !self.validation_pending && Instant::now() < self.health_check_at { return; }
+        tokio::pin!(cancelled);
         let initial_check = self.validation_pending;
         self.validation_pending = false;
         self.health_check_at = Instant::now() + Duration::from_secs(5);
-        let good = match self.status.server.clone() { Some(id) => self.delay(&id).await.is_ok(), None => false };
+        let good = tokio::select! {
+            _ = &mut cancelled => return,
+            result = async { match &self.status.server { Some(id) => self.delay(id).await.is_ok(), None => false } } => result,
+        };
         if good { self.health_failures = 0; self.failures = 0; self.status.phase = "connected".into(); self.status.error = None; return; }
         self.health_failures += 1;
-        if initial_check {
-            if self.plan.as_ref().unwrap().settings.selected == "auto" && self.failover().await { self.health_failures = 0; self.status.phase = "connected".into(); return; }
-            self.stop_child().await; self.retry("Нет доступа через выбранный сервер".into()); return;
+        if !initial_check && self.health_failures < 2 { return; }
+        if !initial_check { self.status.phase = "reconnecting".into(); }
+        if self.plan.as_ref().unwrap().settings.selected == "auto" {
+            let switched = tokio::select! {
+                _ = &mut cancelled => return,
+                result = self.failover() => result,
+            };
+            if switched { self.health_failures = 0; self.status.phase = "connected".into(); return; }
         }
-        if self.health_failures < 2 { return; }
-        self.status.phase = "reconnecting".into();
-        if self.plan.as_ref().unwrap().settings.selected == "auto" && self.failover().await { self.health_failures = 0; self.status.phase = "connected".into(); return; }
-        self.stop_child().await; self.retry("Соединение потеряно".into());
+        self.stop_child().await;
+        self.retry(if initial_check { "Нет доступа через выбранный сервер" } else { "Соединение потеряно" }.into());
     }
     async fn stop_child(&mut self) {
-        let child = self.child.take();
-        let owns_tun = self.owns_tun;
-        let stop = async move { if let Some(mut child) = child { let _ = child.kill().await; let _ = child.wait().await; } };
-        let cleanup = async move { if owns_tun { cleanup_tun().await; } };
-        tokio::join!(stop, cleanup);
+        if let Some(mut child) = self.child.take() { let _ = child.kill().await; }
+        if self.owns_tun { cleanup_tun().await; }
         self.finish_stderr().await;
         #[cfg(windows)] { self.job = None; }
         self.owns_tun = false;
@@ -252,6 +255,13 @@ impl Engine {
 }
 pub async fn cleanup_tun() {
     #[cfg(windows)] {
+        use windows_sys::Win32::NetworkManagement::{IpHelper::ConvertInterfaceAliasToLuid, Ndis::NET_LUID_LH};
+        let alias: Vec<u16> = "Relay".encode_utf16().chain(Some(0)).collect();
+        let mut luid = std::mem::MaybeUninit::<NET_LUID_LH>::uninit();
+        // Skip PowerShell only when Windows confirms the adapter is gone.
+        let result = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), luid.as_mut_ptr()) };
+        if result == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND ||
+            result == windows_sys::Win32::Foundation::ERROR_NOT_FOUND { return; }
         let script = "$a = Get-NetAdapter -Name 'Relay' -ErrorAction SilentlyContinue; if ($a) { $ip = Get-NetIPAddress -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq '172.29.0.1' -or $_.IPAddress -eq 'fdfe:dcba:9876::1' }; if ($ip) { Get-NetRoute -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue; Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction SilentlyContinue } }";
         let _ = timeout(Duration::from_secs(8), command(std::path::Path::new("powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", script]).status()).await;
     }
