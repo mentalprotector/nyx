@@ -41,12 +41,21 @@ async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
 }
 async fn refresh(state: &AppState, id: String) -> Result<ImportReport, String> {
     let current = state.data.lock().await.subscriptions.iter().find(|s| s.id == id).cloned().ok_or("Подписка не найдена")?;
-    let (incoming, report) = subscription::fetch(&current.url, &id).await?;
+    let (mut incoming, report) = subscription::fetch(&current.url, &id).await?;
     let _guard = state.operation.lock().await;
     let mut next = state.data.lock().await.clone();
     let sub = next.subscriptions.iter_mut().find(|s| s.id == id).ok_or("Подписка удалена")?;
     sub.updated_at = now();
     sub.import = report.clone();
+    // IDs include the subscription and outbound configuration, excluding the display name.
+    for server in &mut incoming {
+        if let Some(previous) = next.servers.iter().find(|s| s.id == server.id) {
+            server.available = previous.available;
+            server.latency_ms = previous.latency_ms;
+            server.speed_mbps = previous.speed_mbps;
+            server.last_error.clone_from(&previous.last_error);
+        }
+    }
     next.servers.retain(|s| s.subscription_id != id); next.servers.extend(incoming);
     if next.settings.selected != "auto" && !next.servers.iter().any(|s| s.id == next.settings.selected) { next.settings.selected = "auto".into(); }
     state.commit(next).await?;

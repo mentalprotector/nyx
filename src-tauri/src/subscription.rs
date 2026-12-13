@@ -11,10 +11,20 @@ fn unbase64(s: &str) -> Option<String> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     [STANDARD.decode(&s), STANDARD_NO_PAD.decode(&s), URL_SAFE.decode(&s), URL_SAFE_NO_PAD.decode(&s)].into_iter().find_map(|r| r.ok().and_then(|b| String::from_utf8(b).ok()))
 }
+fn valid_port_range(value: &Value) -> bool {
+    let Some((start, end)) = value.as_str().and_then(|s| s.split_once(':')) else { return false; };
+    matches!((start.parse::<u16>(), end.parse::<u16>()), (Ok(a), Ok(b)) if a > 0 && a <= b)
+}
 pub fn validate_outbound(v: &Value) -> Result<(), String> {
     let protocol = v["type"].as_str().unwrap_or("");
     if !["vless", "hysteria2"].contains(&protocol) { return Err("Поддерживаются VLESS и Hysteria2".into()); }
-    if v["server"].as_str().unwrap_or("").is_empty() || v["server_port"].as_u64().filter(|p| *p > 0 && *p <= 65535).is_none() { return Err("Некорректный адрес сервера".into()); }
+    let valid_port = match v.get("server_port") {
+        Some(port) => port.as_u64().is_some_and(|p| (1..=65535).contains(&p)),
+        None => protocol == "hysteria2" && v["server_ports"].as_array()
+            .is_some_and(|ranges| !ranges.is_empty() && ranges.iter().all(valid_port_range)),
+    };
+    if v["server"].as_str().unwrap_or("").is_empty() || !valid_port { return Err("Некорректный адрес сервера".into()); }
+    if v["transport"]["type"] == "xhttp" { return Err("Транспорт VLESS XHTTP пока не поддерживается".into()); }
     let fields = ["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "password", "tls", "transport", "obfs", "up_mbps", "down_mbps", "server_ports", "hop_interval"];
     if v.as_object().ok_or("Некорректный сервер")?.keys().any(|k| !fields.contains(&k.as_str())) { return Err("Неподдерживаемые параметры сервера".into()); }
     if protocol == "vless" && uuid::Uuid::parse_str(v["uuid"].as_str().unwrap_or("")).is_err() { return Err("Некорректный UUID".into()); }
