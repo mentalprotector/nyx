@@ -14,7 +14,7 @@
   const defaults: Settings = { auto_start: false, auto_connect: false, selected: 'auto', route_mode: 'all', refresh_hours: 12 };
   let data: Snapshot = { subscriptions: [], servers: [], rules: [], settings: defaults, pending: false, testing: false };
   let status: Status = { phase: 'disconnected', server: null, error: null, service_ready: false, retry_in: 0, version: '' };
-  let appVersion = '';
+  let appVersion = '', refreshProgress = '';
   let ready = false, busy = '', notice = '', noticeError = false, page = 'servers', query = '', filter = '', settingsDirty = false;
   let sortBy: 'latency' | 'speed' | '' = '', sortDirection: 'asc' | 'desc' = 'asc';
   let settings = { ...defaults }, logs: [number, string][] = [];
@@ -83,19 +83,25 @@
   }
   async function update(id: string) { await perform(id, async () => { const report = await invoke<ImportReport>('update_subscription', { id }); await reload(); if (report.skipped) message(`Обновлено: ${report.added} · Пропущено: ${report.skipped}`); }); }
   async function refreshAndCheck() {
-    await perform('refresh-check', async () => {
+    if (busy || data.testing || refreshProgress) return;
+    notice = '';
+    try {
       const failures: string[] = [];
       let updated = 0, checked = 0;
-      for (const sub of data.subscriptions) {
+      const subscriptions = data.subscriptions;
+      for (const [index, sub] of subscriptions.entries()) {
+        const position = `${index + 1} из ${subscriptions.length}`;
+        refreshProgress = `Обновление ${position}…`;
         try {
           await invoke<ImportReport>('update_subscription', { id: sub.id });
           updated++;
           await reload();
           const ids = data.servers.filter(server => server.subscription_id === sub.id).map(server => server.id);
           if (ids.length) {
-            checked += ids.length;
+            refreshProgress = `Проверка ${position} · серверов: ${ids.length}`;
             try {
               await invoke('test_servers', { ids, speed: false });
+              checked += ids.length;
             } catch (error) { failures.push(`${sub.name}: проверка — ${String(error)}`); }
           }
         } catch (error) { failures.push(`${sub.name}: обновление — ${String(error)}`); }
@@ -103,7 +109,8 @@
       await reload();
       const summary = `Обновлено подписок: ${updated} · Проверено серверов: ${checked}`;
       message(failures.length ? `${summary}. ${failures.join('; ')}` : summary, failures.length > 0);
-    });
+    } catch (error) { message(String(error), true); }
+    finally { refreshProgress = ''; }
   }
   async function changeRules(rules: Rule[]) { await perform('rules', async () => { await invoke('save_rules', { rules }); await reload(); }); }
   function moveRule(index: number, direction: number) { const rules = [...data.rules]; [rules[index], rules[index + direction]] = [rules[index + direction], rules[index]]; void changeRules(rules); }
@@ -159,28 +166,28 @@
       {#if data.pending && active}<div class="service-row"><span>Есть неприменённые изменения</span><button disabled={!!busy} onclick={() => perform('apply', async () => { status = await invoke('set_connection', { enabled: true }); data = { ...data, pending: false }; })}>Применить</button></div>{/if}
       <div class="page-title"><h1>{pages.find(p => p.id === page)?.name}</h1>{#if page === 'servers'}<span class="count">{visible.length}</span>{/if}
         <div class="title-actions">
-          {#if page === 'servers'}<button disabled={!data.subscriptions.length || !!busy || data.testing} onclick={refreshAndCheck}><Icon name="refresh" size={16}/>{busy === 'refresh-check' ? 'Обновление и проверка…' : 'Обновить и проверить'}</button>{/if}
+          {#if page === 'servers'}<button disabled={!data.subscriptions.length || !!busy || data.testing || !!refreshProgress} onclick={refreshAndCheck}><Icon name="refresh" size={16}/>{refreshProgress || 'Обновить и проверить'}</button>{/if}
           {#if page === 'subscriptions'}<button class="primary" disabled={!!busy} onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить</button>{/if}
           {#if page === 'rules'}<button class="primary" disabled={!!busy} onclick={() => open('rule')}><Icon name="plus" size={16}/>Добавить</button>{/if}
           {#if page === 'logs'}<button onclick={() => perform('logs', async () => { logs = await invoke('get_logs'); })}><Icon name="refresh" size={16}/>Обновить</button>{/if}
         </div>
       </div>
       {#if page === 'servers'}
-        <div class="toolbar"><input class="search" aria-label="Поиск серверов" placeholder="Поиск" bind:value={query}/><select aria-label="Подписка" bind:value={filter}><option value="">Все подписки</option>{#each data.subscriptions as sub}<option value={sub.id}>{sub.name}</option>{/each}</select><button disabled={!visible.length || data.testing || !!busy} onclick={() => test(visible.map(s => s.id))}><Icon name="test" size={16}/>{data.testing ? 'Проверка…' : 'Проверить'}</button></div>
+        <div class="toolbar"><input class="search" aria-label="Поиск серверов" placeholder="Поиск" bind:value={query}/><select aria-label="Подписка" bind:value={filter}><option value="">Все подписки</option>{#each data.subscriptions as sub}<option value={sub.id}>{sub.name}</option>{/each}</select><button disabled={!visible.length || data.testing || !!refreshProgress || !!busy} onclick={() => test(visible.map(s => s.id))}><Icon name="test" size={16}/>{data.testing ? 'Проверка…' : 'Проверить'}</button></div>
         {#if !data.servers.length}<div class="empty"><button onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить подписку</button></div>{:else}
         <div class="table-wrap"><table><thead><tr><th>Сервер</th><th>Протокол</th><th class="numeric" aria-sort={sortBy === 'latency' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}><button class="sort-button" class:active={sortBy === 'latency'} onclick={() => sortServers('latency')}>Задержка{#if sortBy === 'latency'} <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>{/if}</button></th><th class="numeric" aria-sort={sortBy === 'speed' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}><button class="sort-button" class:active={sortBy === 'speed'} onclick={() => sortServers('speed')}>Мбит/с{#if sortBy === 'speed'} <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>{/if}</button></th><th></th></tr></thead><tbody>
-          <tr class:auto-option class:selected={data.settings.selected === 'auto'}>
+          <tr class="auto-option" class:selected={data.settings.selected === 'auto'}>
             <td><button class="server-name" aria-pressed={data.settings.selected === 'auto'} onclick={() => choose('auto')} disabled={!ready || !!busy}><span class="auto-mark" aria-hidden="true"><Icon name="servers" size={14}/></span><span class="auto-label"><span>Автовыбор</span><small>По результатам проверок</small></span>{#if data.settings.selected === 'auto'}<Icon name="check" size={14}/>{/if}</button></td>
             <td><span class="protocol">Автоматически</span></td><td class="numeric">—</td><td class="numeric">—</td><td></td>
           </tr>
           {#each sortedVisible as server}<tr class:selected={data.settings.selected === server.id}>
             <td><button class="server-name" aria-pressed={data.settings.selected === server.id} onclick={() => choose(server.id)} disabled={!ready || !!busy}><span class="dot" class:online={server.available === true} class:offline={server.available === false}></span><span>{server.name}</span>{#if status.server === server.id && active}<Icon name="check" size={14}/>{/if}</button></td>
             <td><span class="protocol">{server.protocol === 'vless' ? 'VLESS' : 'HY2'}</span></td><td class="numeric" title={server.last_error || ''}>{server.latency_ms !== null ? `${server.latency_ms} мс` : server.available === false ? 'Недоступен' : server.last_error ? 'Ошибка запуска' : '—'}</td><td class="numeric">{server.speed_mbps?.toFixed(1) || '—'}</td>
-            <td><div class="row-actions"><button class="icon-button" aria-label={`Проверить ${server.name}`} title="Проверить" disabled={data.testing || !!busy} onclick={() => test([server.id])}><Icon name="test" size={16}/></button><button class="icon-button" aria-label={`Измерить скорость ${server.name}, загрузка 10 МБ`} title="Скорость · 10 МБ" disabled={data.testing || !!busy} onclick={() => test([server.id], true)}><Icon name="speed" size={16}/></button></div></td>
+            <td><div class="row-actions"><button class="icon-button" aria-label={`Проверить ${server.name}`} title="Проверить" disabled={data.testing || !!refreshProgress || !!busy} onclick={() => test([server.id])}><Icon name="test" size={16}/></button><button class="icon-button" aria-label={`Измерить скорость ${server.name}, загрузка 10 МБ`} title="Скорость · 10 МБ" disabled={data.testing || !!refreshProgress || !!busy} onclick={() => test([server.id], true)}><Icon name="speed" size={16}/></button></div></td>
           </tr>{/each}
         </tbody></table></div>{/if}
       {:else if page === 'subscriptions'}
-        <div class="subscription-list">{#each data.subscriptions as sub}<div class="subscription-row"><div><strong>{sub.name}</strong><div class="metadata">{sub.count} серверов <span>·</span> {date(sub.updated_at)}</div>{#if sub.import.skipped}<details class="import-details"><summary>Пропущено: {sub.import.skipped}</summary>{#each Object.entries(sub.import.reasons) as [reason, count]}<div>{reason}: {count}</div>{/each}</details>{/if}</div><div class="row-actions"><button class="icon-button" title="Обновить" aria-label={`Обновить ${sub.name}`} disabled={!!busy} onclick={() => update(sub.id)}><Icon name="refresh"/></button><button class="icon-button" title="Переименовать" aria-label={`Переименовать ${sub.name}`} disabled={!!busy} onclick={() => open('rename', sub.id, sub.name)}><Icon name="edit"/></button><button class="icon-button danger" title="Удалить" aria-label={`Удалить ${sub.name}`} disabled={!!busy} onclick={() => open('delete-subscription', sub.id, sub.name)}><Icon name="trash"/></button></div></div>{/each}</div>
+        <div class="subscription-list">{#each data.subscriptions as sub}<div class="subscription-row"><div><strong>{sub.name}</strong><div class="metadata">{sub.count} серверов <span>·</span> {date(sub.updated_at)}</div>{#if sub.import.skipped}<details class="import-details"><summary>Пропущено: {sub.import.skipped}</summary>{#each Object.entries(sub.import.reasons) as [reason, count]}<div>{reason}: {count}</div>{/each}</details>{/if}</div><div class="row-actions"><button class="icon-button" title="Обновить" aria-label={`Обновить ${sub.name}`} disabled={!!busy || !!refreshProgress} onclick={() => update(sub.id)}><Icon name="refresh"/></button><button class="icon-button" title="Переименовать" aria-label={`Переименовать ${sub.name}`} disabled={!!busy} onclick={() => open('rename', sub.id, sub.name)}><Icon name="edit"/></button><button class="icon-button danger" title="Удалить" aria-label={`Удалить ${sub.name}`} disabled={!!busy || !!refreshProgress} onclick={() => open('delete-subscription', sub.id, sub.name)}><Icon name="trash"/></button></div></div>{/each}</div>
       {:else if page === 'rules'}
         <div class="mode-row"><span>По умолчанию</span><select aria-label="Маршрутизация по умолчанию" value={data.settings.route_mode} disabled={!!busy} onchange={e => perform('mode', async () => { await invoke('save_settings', { settings: { ...data.settings, route_mode: e.currentTarget.value } }); await reload(); })}><option value="all">Через VPN</option><option value="selected">Напрямую</option></select></div>
         <div class="rule-list">{#each data.rules as rule, i}<div class="rule-row"><span class="rule-index">{i + 1}</span><div class="rule-main"><span class="rule-value">{rule.value}</span><small>{rule.kind === 'domain' ? 'Домен' : rule.kind === 'ip' ? 'IP / подсеть' : 'Приложение'}</small></div><span class="rule-action" class:blocked={rule.action === 'block'}>{rule.action === 'direct' ? 'Напрямую' : rule.action === 'proxy' ? 'VPN' : 'Блокировать'}</span><div class="row-actions"><button class="icon-button" aria-label="Выше" disabled={i === 0 || !!busy} onclick={() => moveRule(i, -1)}><Icon name="up" size={15}/></button><button class="icon-button" aria-label="Ниже" disabled={i === data.rules.length - 1 || !!busy} onclick={() => moveRule(i, 1)}><Icon name="down" size={15}/></button><button class="icon-button" aria-label="Изменить правило" disabled={!!busy} onclick={() => open('rule', rule.id)}><Icon name="edit" size={15}/></button><button class="icon-button danger" aria-label="Удалить правило" disabled={!!busy} onclick={() => changeRules(data.rules.filter(r => r.id !== rule.id))}><Icon name="trash" size={15}/></button></div></div>{/each}</div>
