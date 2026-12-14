@@ -29,7 +29,7 @@ mod windows {
     }
     pub fn show_error(message: &str) {
         let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-        let title: Vec<u16> = "Relay".encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "Nyx".encode_utf16().chain(Some(0)).collect();
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x10); }
     }
     pub fn install(sid: &str) -> Result<(), String> {
@@ -65,7 +65,7 @@ mod windows {
         let acl = std::process::Command::new("icacls.exe").arg(&runtime).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]).output().map_err(|_| "Ошибка прав каталога")?;
         if !acl.status.success() { return Err("Не удалось защитить конфигурацию".into()); }
         let info = ServiceInfo {
-            name: "RelayTunnel".into(), display_name: "Relay Tunnel".into(), service_type: ServiceType::OWN_PROCESS,
+            name: "RelayTunnel".into(), display_name: "Nyx Tunnel".into(), service_type: ServiceType::OWN_PROCESS,
             start_type: ServiceStartType::AutoStart, error_control: ServiceErrorControl::Normal,
             executable_path: target.join("relay-service.exe"), launch_arguments: vec![sid.into()],
             dependencies: vec![], account_name: None, account_password: None,

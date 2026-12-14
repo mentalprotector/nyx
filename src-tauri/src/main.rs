@@ -118,8 +118,10 @@ fn icon(phase: &str) -> tauri::image::Image<'static> {
     let color = match phase { "connected" => [48, 190, 134], "connecting" | "reconnecting" => [238, 177, 67], "error" => [232, 86, 86], _ => [139, 145, 159] };
     let mut rgba = vec![0u8; 32 * 32 * 4];
     for y in 0..32i32 { for x in 0..32i32 {
-        let distance = (x - 16).pow(2) + (y - 16).pow(2);
-        if (65..=180).contains(&distance) || (x >= 14 && x <= 18 && y >= 3 && y <= 17) {
+        let moon = (x - 15).pow(2) + (y - 16).pow(2) <= 14 * 14
+            && (x - 22).pow(2) + (y - 10).pow(2) > 12 * 12;
+        let star = (x - 23).abs() * 5 + (y - 10).abs() * 4 <= 20;
+        if moon || star {
             let offset = ((y * 32 + x) * 4) as usize; rgba[offset..offset + 3].copy_from_slice(&color); rgba[offset + 3] = 255;
         }
     } }
@@ -161,7 +163,7 @@ fn tray_menu(app: &tauri::AppHandle, status: &Status, data: &Data) -> tauri::Res
 async fn connection(app: &tauri::AppHandle, enabled: bool) -> Result<Status, String> {
     let state = app.state::<AppState>();
     if enabled && ipc::call(Request::Status).await?.version != env!("CARGO_PKG_VERSION") {
-        return Err("Обновите службу Relay".into());
+        return Err("Обновите службу Nyx".into());
     }
     let request = if enabled {
         let d = state.data.lock().await; Request::Connect(Plan::from(&*d))
@@ -244,7 +246,7 @@ fn main() {
             let auto_connect = data.settings.auto_connect;
             app.manage(AppState { data: Mutex::new(data), path, resources: res, logs: Mutex::new(vec![]), pending: AtomicBool::new(false), operation: Mutex::new(()), status_changed: tokio::sync::Notify::new(), testing: AtomicBool::new(false), quitting: AtomicBool::new(false) });
             let (menu, mut toggle) = tauri::async_runtime::block_on(async { tray_menu(app.handle(), &Status::default(), &*app.state::<AppState>().data.lock().await) })?;
-            tauri::tray::TrayIconBuilder::with_id("relay").icon(icon("disconnected")).tooltip("Relay · Отключено").menu(&menu).show_menu_on_left_click(false)
+            tauri::tray::TrayIconBuilder::with_id("relay").icon(icon("disconnected")).tooltip("Nyx · Отключено").menu(&menu).show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| { if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event { show(tray.app_handle()); } })
                 .on_menu_event(|app, event| { match event.id.as_ref() {
                     "open" => show(app),
@@ -270,7 +272,7 @@ fn main() {
                         let state = app.state::<AppState>();
                         if state.quitting.swap(true, Ordering::SeqCst) { return; }
                         if let Err(error) = ipc::call(Request::Disconnect).await {
-                            if error != "Служба Relay недоступна" {
+                            if error != "Служба Nyx недоступна" {
                                 state.quitting.store(false, Ordering::SeqCst); let _ = app.emit("operation-error", error); show(&app); return;
                             }
                         }
@@ -307,7 +309,7 @@ fn main() {
                     if status != previous {
                         let label = match status.phase.as_str() { "connected" => "Подключено", "connecting" => "Подключение", "reconnecting" => "Переподключение", "error" => "Ошибка", _ => "Отключено" };
                         let server = { let state = handle.state::<AppState>(); let data = state.data.lock().await; data.servers.iter().find(|s| Some(&s.id) == status.server.as_ref()).map(|s| s.name.clone()).unwrap_or_default() };
-                        if let Some(tray) = handle.tray_by_id("relay") { let _ = tray.set_icon(Some(icon(&status.phase))); let _ = tray.set_tooltip(Some(format!("Relay · {label}{}", if server.is_empty() { String::new() } else { format!(" · {server}") }))); }
+                        if let Some(tray) = handle.tray_by_id("relay") { let _ = tray.set_icon(Some(icon(&status.phase))); let _ = tray.set_tooltip(Some(format!("Nyx · {label}{}", if server.is_empty() { String::new() } else { format!(" · {server}") }))); }
                         if let Some(error) = &status.error { if previous.error.as_ref() != Some(error) { handle.state::<AppState>().log(error.clone()).await; } }
                         previous = status.clone();
                     }
@@ -331,5 +333,5 @@ fn main() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!()).expect("Не удалось запустить Relay");
+        .run(tauri::generate_context!()).expect("Не удалось запустить Nyx");
 }

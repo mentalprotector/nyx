@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320" aria-hidden="true">
+  <defs>
+    <linearGradient id="lunar" x1="0%" y1="0%" x2="95%" y2="100%">
+      <stop stop-color="#faf0ff"/><stop offset=".42" stop-color="#bd92fa"/><stop offset="1" stop-color="#5a367b"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#lunar)" transform="rotate(-27 160 160)">
+    <circle cx="160" cy="160" r="127" stroke-width="1.5" stroke-dasharray="214 21 86 43 198 30 180 26" opacity=".8"/>
+    <circle cx="160" cy="160" r="113" stroke-width="1" stroke-dasharray="75 38 209 44 131 75 82 56" opacity=".42"/>
+    <circle cx="160" cy="160" r="137" stroke-width=".8" stroke-dasharray="1 9" opacity=".48"/>
+  </g>
+  <g fill="url(#lunar)">
+    <path d="M253 57Q265 70 282 59Q274 83 255 74Q249 69 253 57Z"/>
+    <path d="M64 246Q54 235 39 243Q46 223 62 230Q68 234 64 246Z" opacity=".68"/>
+    <path d="M87 49l2.5 7.5L97 59l-7.5 2.5L87 69l-2.5-7.5L77 59l7.5-2.5Z"/>
+    <path d="M225 257l2.25 6.75L234 266l-6.75 2.25L225 275l-2.25-6.75L216 266l6.75-2.25Z" opacity=".72"/>
+    <circle cx="40" cy="105" r="2"/><circle cx="278" cy="215" r="1.5"/><circle cx="171" cy="24" r="1.9"/>
+  </g>
+</svg>

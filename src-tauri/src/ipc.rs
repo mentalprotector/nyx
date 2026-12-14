@@ -23,7 +23,7 @@ pub async fn call(request: Request) -> Result<Status, String> {
                 match ClientOptions::new().open(PIPE) {
                     Ok(pipe) => { stream = Some(pipe); break; },
                     Err(e) if e.raw_os_error() == Some(231) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-                    Err(_) => return Err("Служба Relay недоступна".into()),
+                    Err(_) => return Err("Служба Nyx недоступна".into()),
                 }
             }
             let mut pipe = stream.ok_or("Служба занята")?;

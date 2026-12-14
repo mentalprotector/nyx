@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import NightSky from './NightSky.svelte';
   import Icon from './Icon.svelte';
   type Settings = { auto_connect: boolean; auto_start: boolean; selected: string; route_mode: string; refresh_hours: number };
   type Server = { id: string; subscription_id: string; name: string; protocol: string; latency_ms: number | null; speed_mbps: number | null; available: boolean | null; last_error: string | null };
@@ -22,6 +23,11 @@
   const pages = [{ id: 'servers', name: 'Серверы' }, { id: 'subscriptions', name: 'Подписки' }, { id: 'rules', name: 'Правила' }, { id: 'settings', name: 'Настройки' }, { id: 'logs', name: 'Журнал' }];
   const phases: Record<string, string> = { disconnected: 'Отключено', disconnecting: 'Отключение', connecting: 'Подключение', connected: 'Подключено', reconnecting: 'Переподключение', error: 'Ошибка' };
   $: active = ['connected', 'connecting', 'reconnecting'].includes(status.phase);
+  $: connecting = status.phase === 'connecting' || status.phase === 'reconnecting';
+  $: pose = connecting || status.phase === 'disconnecting' ? 'connecting'
+    : status.phase === 'error' || status.error ? 'error' : active ? 'connected' : 'disconnected';
+  $: portraitRow = active && status.server ? status.server : data.settings.selected;
+  $: actionLabel = active ? 'Отключить' : 'Подключить';
   $: serviceOutdated = !!appVersion && status.service_ready && status.version !== appVersion;
   $: visible = data.servers.filter(s => (!filter || s.subscription_id === filter) && s.name.toLowerCase().includes(query.toLowerCase()));
   $: sortedVisible = sortBy ? [...visible].sort((a, b) => {
@@ -32,7 +38,9 @@
     const order = left - right;
     return sortDirection === 'asc' ? order : -order;
   }) : visible;
-  $: currentName = data.servers.find(s => s.id === status.server)?.name || '';
+  $: selectedName = data.settings.selected === 'auto' ? 'Автовыбор' : data.servers.find(s => s.id === data.settings.selected)?.name;
+  $: displayName = (active && data.servers.find(s => s.id === status.server)?.name)
+    || (data.servers.length ? selectedName || 'VPN' : 'Nyx');
   function message(text: string, error = false) { notice = text; noticeError = error; }
   async function reload() { data = await invoke<Snapshot>('snapshot'); if (!settingsDirty) settings = { ...data.settings }; }
   async function perform(key: string, action: () => Promise<void>) {
@@ -143,21 +151,44 @@
   });
 </script>
 
+{#snippet portrait()}
+  <img class="mini-nyx" src={`/nyx/nyx-${pose}-64.png`}
+    srcset={`/nyx/nyx-${pose}-64.png 2x, /nyx/nyx-${pose}-128.png 4x`}
+    width="32" height="32" alt={phases[status.phase]}/>
+{/snippet}
+
 <div class="shell">
-  <aside>
-    <div class="brand"><span class="brand-icon"><Icon name="power" size={21}/></span>Relay</div>
+  <header data-phase={pose}>
+    <NightSky/>
     <nav aria-label="Разделы">
-      {#each pages as item}<button class:chosen={page === item.id} onclick={() => navigate(item.id)}><Icon name={item.id}/><span>{item.name}</span>{#if item.id === 'subscriptions' && data.subscriptions.length}<small>{data.subscriptions.length}</small>{/if}</button>{/each}
+      <span class="brand">Nyx</span>
+      {#each pages as item}
+        <button class:chosen={page === item.id} aria-current={page === item.id ? 'page' : undefined} onclick={() => navigate(item.id)}>
+          {item.name}{#if item.id === 'subscriptions' && data.subscriptions.length}<small>{data.subscriptions.length}</small>{/if}
+        </button>
+      {/each}
     </nav>
-    <div class="sidebar-bottom"><span class="dot" class:online={status.phase === 'connected'} class:waiting={status.phase === 'connecting' || status.phase === 'reconnecting'}></span><span>{phases[status.phase] || 'Отключено'}</span></div>
-  </aside>
-  <main>
-    <header>
-      <div class="connection-info"><div class="eyebrow">{phases[status.phase] || 'Отключено'}{status.retry_in ? ` · ${status.retry_in} с` : ''}</div><div class="connection-name">{status.phase === 'connected' ? currentName || 'VPN' : 'Relay'}</div></div>
-      <div class="connection-controls">
-        <button class="power" class:enabled={active} disabled={!ready || !!busy || (!active && (!data.servers.length || !status.service_ready || serviceOutdated))} onclick={connect} aria-label={active ? 'Отключить' : 'Подключить'} title={active ? 'Отключить' : 'Подключить'}><Icon name="power" size={23}/></button>
+    <div class="muse" aria-hidden="true">
+      <img class="orbit" class:spinning={connecting} src="/nyx/nyx-orbit.svg" alt=""/>
+      {#each ['connected', 'connecting', 'disconnected', 'error'] as state}
+        <img class:shown={pose === state} src={`/nyx/nyx-${state}.png`} alt=""/>
+      {/each}
+    </div>
+    <div class="connection">
+      <label class="power" for="vpn-toggle">
+        <img src="/nyx/moon.svg" alt=""/>
+      </label>
+      <div class="connection-info">
+        <div class="phase" role="status">{phases[status.phase] || 'Отключено'}{status.retry_in ? ` · ${status.retry_in} с` : ''}</div>
+        <div class="connection-name" title={displayName}>{displayName}</div>
+        <button id="vpn-toggle" class="vpn-toggle" aria-label={actionLabel} onclick={connect}
+          disabled={!ready || !!busy || (!active && (!data.servers.length || !status.service_ready || serviceOutdated))}>
+          <Icon name="power" size={16}/>{actionLabel}
+        </button>
       </div>
-    </header>
+    </div>
+  </header>
+  <main>
     <div class="content">
       {#if notice}<div class="notice" class:error={noticeError} role={noticeError ? 'alert' : 'status'}><span>{notice}</span><button class="icon-button" aria-label="Закрыть" onclick={() => notice = ''}><Icon name="close" size={15}/></button></div>{/if}
       {#if status.error && status.error !== notice}<div class="notice error" role="status">{status.error}</div>{/if}
@@ -177,11 +208,11 @@
         {#if !data.servers.length}<div class="empty"><button onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить подписку</button></div>{:else}
         <div class="table-wrap"><table><thead><tr><th>Сервер</th><th>Протокол</th><th class="numeric" aria-sort={sortBy === 'latency' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}><button class="sort-button" class:active={sortBy === 'latency'} onclick={() => sortServers('latency')}>Задержка{#if sortBy === 'latency'} <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>{/if}</button></th><th class="numeric" aria-sort={sortBy === 'speed' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}><button class="sort-button" class:active={sortBy === 'speed'} onclick={() => sortServers('speed')}>Мбит/с{#if sortBy === 'speed'} <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>{/if}</button></th><th></th></tr></thead><tbody>
           <tr class="auto-option" class:selected={data.settings.selected === 'auto'}>
-            <td><button class="server-name" aria-pressed={data.settings.selected === 'auto'} onclick={() => choose('auto')} disabled={!ready || !!busy}><span class="auto-mark" aria-hidden="true"><Icon name="servers" size={14}/></span><span class="auto-label"><span>Автовыбор</span><small>По результатам проверок</small></span>{#if data.settings.selected === 'auto'}<Icon name="check" size={14}/>{/if}</button></td>
+            <td><button class="server-name" aria-pressed={data.settings.selected === 'auto'} onclick={() => choose('auto')} disabled={!ready || !!busy}><span class="auto-mark" aria-hidden="true"><Icon name="servers" size={14}/></span><span class="auto-label"><span>Автовыбор</span><small>По результатам проверок</small></span>{#if portraitRow === 'auto'}{@render portrait()}{:else if data.settings.selected === 'auto'}<Icon name="check" size={14}/>{/if}</button></td>
             <td><span class="protocol">Автоматически</span></td><td class="numeric">—</td><td class="numeric">—</td><td></td>
           </tr>
           {#each sortedVisible as server}<tr class:selected={data.settings.selected === server.id}>
-            <td><button class="server-name" aria-pressed={data.settings.selected === server.id} onclick={() => choose(server.id)} disabled={!ready || !!busy}><span class="dot" class:online={server.available === true} class:offline={server.available === false}></span><span>{server.name}</span>{#if status.server === server.id && active}<Icon name="check" size={14}/>{/if}</button></td>
+            <td><button class="server-name" aria-pressed={data.settings.selected === server.id} onclick={() => choose(server.id)} disabled={!ready || !!busy}><span class="dot" class:online={server.available === true} class:offline={server.available === false}></span><span>{server.name}</span>{#if portraitRow === server.id}{@render portrait()}{/if}</button></td>
             <td><span class="protocol">{server.protocol === 'vless' ? 'VLESS' : 'HY2'}</span></td><td class="numeric" title={server.last_error || ''}>{server.latency_ms !== null ? `${server.latency_ms} мс` : server.available === false ? 'Недоступен' : server.last_error ? 'Ошибка запуска' : '—'}</td><td class="numeric">{server.speed_mbps?.toFixed(1) || '—'}</td>
             <td><div class="row-actions"><button class="icon-button" aria-label={`Проверить ${server.name}`} title="Проверить" disabled={data.testing || !!refreshProgress || !!busy} onclick={() => test([server.id])}><Icon name="test" size={16}/></button><button class="icon-button" aria-label={`Измерить скорость ${server.name}, загрузка 10 МБ`} title="Скорость · 10 МБ" disabled={data.testing || !!refreshProgress || !!busy} onclick={() => test([server.id], true)}><Icon name="speed" size={16}/></button></div></td>
           </tr>{/each}
