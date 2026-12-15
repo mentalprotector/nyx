@@ -292,7 +292,7 @@ pub async fn probe(core: PathBuf, directory: PathBuf, server: Server, speed: boo
     let socks = port()?;
     let id = server.id.clone();
     let mut engine = Engine::new(core, directory.clone())?;
-    engine.plan = Some(Plan { servers: vec![server], rules: vec![], settings: Settings { selected: id.clone(), ..Settings::default() } });
+    engine.plan = Some(Plan { check_paths: vec![], servers: vec![server], rules: vec![], settings: Settings { selected: id.clone(), ..Settings::default() } });
     let result = async {
         engine.start(Some(socks)).await?;
         let latency = engine.delay(&id).await.map_err(EngineError::Network)?;

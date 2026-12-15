@@ -140,7 +140,7 @@ pub fn parse(body: &str, subscription_id: &str) -> Result<(Vec<Server>, ImportRe
 pub async fn fetch(url: &str, id: &str) -> Result<(Vec<Server>, ImportReport), String> {
     let u = Url::parse(url).map_err(|_| "Некорректный URL подписки")?;
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() { return Err("Нужен HTTPS URL подписки".into()); }
-    let client = reqwest::Client::builder().https_only(true).user_agent("sing-box/Relay").connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build().map_err(|_| "Ошибка HTTP-клиента")?;
+    let client = reqwest::Client::builder().no_proxy().https_only(true).user_agent("sing-box/Relay").connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build().map_err(|_| "Ошибка HTTP-клиента")?;
     let mut response = match client.get(u.clone()).send().await {
         Ok(response) => response,
         Err(error) if error.is_connect() || error.is_timeout() || error.is_request() => {

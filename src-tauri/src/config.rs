@@ -23,6 +23,11 @@ pub fn generate(plan: &Plan, api_port: u16, secret: &str, socks_port: Option<u16
     outbounds.push(json!({"type": "selector", "tag": "proxy", "outbounds": ids, "default": selected, "interrupt_exist_connections": false}));
     let mut rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
     let mut dns_rules = Vec::new();
+    if socks_port.is_none() && !plan.check_paths.is_empty() {
+        let via = plan.settings.checks_via_vpn;
+        rules.push(json!({"process_path": plan.check_paths, "action": "route", "outbound": if via { "proxy" } else { "direct" }}));
+        dns_rules.push(json!({"process_path": plan.check_paths, "action": "route", "server": if via { "remote" } else { "local" }}));
+    }
     for rule in &plan.rules {
         validate_rule(rule)?;
         let field = match rule.kind.as_str() { "domain" => "domain_suffix", "ip" => "ip_cidr", _ => "process_path" };
@@ -50,7 +55,7 @@ pub fn generate(plan: &Plan, api_port: u16, secret: &str, socks_port: Option<u16
         "log": {"level": "error", "timestamp": false},
         "dns": {"servers": [{"type": "udp", "tag": "local", "server": "1.1.1.1"}, {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"}], "rules": dns_rules, "final": if default == "proxy" { "remote" } else { "local" }, "strategy": "prefer_ipv4"},
         "inbounds": [inbound], "outbounds": outbounds,
-        "route": {"rules": rules, "final": default, "auto_detect_interface": true, "default_domain_resolver": "local"},
+        "route": {"rules": rules, "final": default, "auto_detect_interface": socks_port.is_none(), "default_domain_resolver": "local"},
         "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{api_port}"), "secret": secret}}
     }))
 }

@@ -27,11 +27,11 @@ pub struct Rule { pub id: String, pub kind: String, pub value: String, pub actio
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub auto_connect: bool, pub auto_start: bool, pub selected: String,
+    pub checks_via_vpn: bool, pub auto_connect: bool, pub auto_start: bool, pub selected: String,
     pub route_mode: String, pub refresh_hours: u64,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { auto_connect: false, auto_start: false, selected: "auto".into(), route_mode: "all".into(), refresh_hours: 12 } }
+    fn default() -> Self { Self { checks_via_vpn: false, auto_connect: false, auto_start: false, selected: "auto".into(), route_mode: "all".into(), refresh_hours: 12 } }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,9 +46,9 @@ pub struct Status {
     pub version: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Plan { pub servers: Vec<Server>, pub rules: Vec<Rule>, pub settings: Settings }
+pub struct Plan { #[serde(default)] pub check_paths: Vec<String>, pub servers: Vec<Server>, pub rules: Vec<Rule>, pub settings: Settings }
 impl From<&Data> for Plan {
-    fn from(d: &Data) -> Self { Self { servers: d.servers.clone(), rules: d.rules.clone(), settings: d.settings.clone() } }
+    fn from(d: &Data) -> Self { Self { check_paths: vec![], servers: d.servers.clone(), rules: d.rules.clone(), settings: d.settings.clone() } }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", content = "payload", rename_all = "snake_case")]

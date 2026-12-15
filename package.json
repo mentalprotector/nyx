@@ -1,5 +1,5 @@
 {
-  "name": "relay", "version": "0.1.5", "private": true, "type": "module",
+  "name": "relay", "version": "0.1.6", "private": true, "type": "module",
   "scripts": {"dev": "vite --host 127.0.0.1", "build": "vite build", "tauri": "tauri"},
   "dependencies": {"@tauri-apps/api": "^2", "svelte": "^5.0.0"},
   "devDependencies": {"@sveltejs/vite-plugin-svelte": "^5.0.0", "@tauri-apps/cli": "^2", "typescript": "~5.7.0", "vite": "^6.0.0"}

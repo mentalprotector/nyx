@@ -95,11 +95,14 @@ async fn edit_subscription(state: tauri::State<'_, AppState>, id: String, name: 
     state.commit(next).await
 }
 #[tauri::command]
-async fn save_rules(state: tauri::State<'_, AppState>, rules: Vec<Rule>) -> Result<(), String> {
+fn check_rule(rule: Rule) -> Result<(), String> { validate_rule(&rule) }
+#[tauri::command]
+async fn save_rules(state: tauri::State<'_, AppState>, rules: Vec<Rule>, mode: String) -> Result<(), String> {
+    if !["all", "selected"].contains(&mode.as_str()) { return Err("Некорректный режим".into()); }
     if rules.len() > 2000 { return Err("Слишком много правил".into()); }
     for rule in &rules { validate_rule(rule)?; }
     let _guard = state.operation.lock().await;
-    let mut next = state.data.lock().await.clone(); next.rules = rules; state.commit(next).await
+    let mut next = state.data.lock().await.clone(); next.settings.route_mode = mode; next.rules = rules; state.commit(next).await
 }
 #[tauri::command]
 async fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) -> Result<(), String> {
@@ -110,8 +113,12 @@ async fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) ->
     let changed_start = settings.auto_start != next.settings.auto_start;
     if changed_start { platform::autostart(settings.auto_start)?; }
     let previous = next.settings.auto_start;
+    let reconnect = settings.selected != next.settings.selected || settings.route_mode != next.settings.route_mode
+        || settings.checks_via_vpn != next.settings.checks_via_vpn;
     next.settings = settings;
-    if let Err(error) = state.commit(next).await { if changed_start { let _ = platform::autostart(previous); } return Err(error); }
+    if let Err(error) = store::save(&state.path, &next) { if changed_start { let _ = platform::autostart(previous); } return Err(error); }
+    *state.data.lock().await = next;
+    if reconnect { state.pending.store(true, Ordering::Relaxed); }
     Ok(())
 }
 fn icon(phase: &str) -> tauri::image::Image<'static> {
@@ -166,7 +173,11 @@ async fn connection(app: &tauri::AppHandle, enabled: bool) -> Result<Status, Str
         return Err("Обновите службу Nyx".into());
     }
     let request = if enabled {
-        let d = state.data.lock().await; Request::Connect(Plan::from(&*d))
+        let d = state.data.lock().await; let mut plan = Plan::from(&*d);
+        let app_path = std::env::current_exe().map_err(|_| "Не найден путь Nyx")?;
+        plan.check_paths = [app_path, state.resources.join("sing-box.exe")]
+            .iter().map(|path| path.to_string_lossy().trim_start_matches(r"\\?\").to_owned()).collect();
+        Request::Connect(plan)
     } else { Request::Disconnect };
     let result = ipc::call(request).await;
     state.status_changed.notify_one();
@@ -233,7 +244,7 @@ async fn test_servers(app: tauri::AppHandle, ids: Vec<String>, speed: bool) -> R
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
+        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, check_rule, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
         .on_window_event(|window, event| { if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); } })
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
@@ -243,7 +254,7 @@ fn main() {
             // Never replace an unreadable settings file with an empty configuration.
             if let Some(error) = error { return Err(std::io::Error::other(error).into()); }
             let res = resources(app.handle()).map_err(std::io::Error::other)?;
-            let auto_connect = data.settings.auto_connect;
+            let auto_connect = data.settings.auto_connect || std::env::args_os().any(|arg| arg == "--connect");
             app.manage(AppState { data: Mutex::new(data), path, resources: res, logs: Mutex::new(vec![]), pending: AtomicBool::new(false), operation: Mutex::new(()), status_changed: tokio::sync::Notify::new(), testing: AtomicBool::new(false), quitting: AtomicBool::new(false) });
             let (menu, mut toggle) = tauri::async_runtime::block_on(async { tray_menu(app.handle(), &Status::default(), &*app.state::<AppState>().data.lock().await) })?;
             tauri::tray::TrayIconBuilder::with_id("relay").icon(icon("disconnected")).tooltip("Nyx · Отключено").menu(&menu).show_menu_on_left_click(false)
