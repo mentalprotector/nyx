@@ -21,8 +21,11 @@
   let settings = { ...defaults }, logs: [number, string][] = [];
   let draft: Rule[] = [], mode = 'all', ruleError = '';
   $: dirty = mode !== data.settings.route_mode || JSON.stringify(draft) !== JSON.stringify(data.rules);
-  let domainInput = '';
+  let domainInput = '', appPath = '', pickFile = false;
+  let runningApps: { name: string; path: string }[] = [];
+  let loadingApps = false, appsError = '';
   let modal: HTMLDialogElement, modalKind = '', modalId = '', modalName = '', modalUrl = '', modalValue = '', ruleKind = 'domain', ruleAction = 'direct';
+  $: if (modalKind === 'rule' && ruleKind === 'process' && !pickFile) void loadApplications();
   const pages = [{ id: 'servers', name: 'Серверы' }, { id: 'subscriptions', name: 'Подписки' }, { id: 'rules', name: 'Правила' }, { id: 'settings', name: 'Настройки' }, { id: 'logs', name: 'Журнал' }];
   const phases: Record<string, string> = { disconnected: 'Отключено', disconnecting: 'Отключение', connecting: 'Подключение', connected: 'Подключено', reconnecting: 'Переподключение', error: 'Ошибка' };
   $: active = ['connected', 'connecting', 'reconnecting'].includes(status.phase);
@@ -75,7 +78,29 @@
     domainInput = ''; ruleError = ''; modalKind = kind; modalId = id; modalName = name; modalUrl = ''; modalValue = value;
     ruleKind = 'domain'; ruleAction = 'direct';
     if (kind === 'rule' && id) { const r = draft.find(r => r.id === id)!; ruleKind = r.kind; ruleAction = r.action; modalValue = r.value; }
+    pickFile = ruleKind === 'process';
+    appPath = pickFile ? modalValue : '';
+    if (pickFile) modalValue = '';
     modal.showModal();
+  }
+  function appName(path: string) { return path.split(/[\\/]/).pop() || path; }
+  function appKey(path: string) { return path.trim().replace(/\//g, '\\').toLowerCase(); }
+  async function loadApplications() {
+    if (loadingApps) return;
+    loadingApps = true;
+    appsError = '';
+    try { runningApps = await invoke<typeof runningApps>('running_applications'); }
+    catch (error) { appsError = String(error); runningApps = []; }
+    finally { loadingApps = false; }
+  }
+  $: selectedApp = runningApps.find(app => appKey(app.path) === appKey(appPath));
+  $: missingApp = modalKind === 'rule' && ruleKind === 'process' && !pickFile && (loadingApps || !selectedApp);
+  async function chooseApplication() {
+    ruleError = '';
+    try {
+      const file = await invoke<string | null>('choose_application');
+      if (file) appPath = file;
+    } catch (error) { ruleError = String(error); }
   }
   function addDomains() {
     const actions = new Map<string, string>();
@@ -117,9 +142,20 @@
         return;
       }
       const rule = { id: modalId || crypto.randomUUID(), kind: ruleKind, value: ruleKind === 'domain' ? domain(modalValue) : modalValue.trim(), action: ruleAction };
+      if (rule.kind === 'process') {
+        if (missingApp) return;
+        rule.value = appPath.trim().replace(/^"(.+)"$/, '$1').replace(/\//g, '\\');
+        const index = draft.findIndex(r => r.kind === 'process' && r.id !== rule.id && appKey(r.value) === appKey(rule.value));
+        if (index >= 0) {
+          ruleError = 'Приложение уже в списке. Измените действие в правиле №' + (index + 1) + '.';
+          return;
+        }
+      }
       try { await invoke('check_rule', { rule }); }
       catch (error) { ruleError = String(error); return; }
-      draft = modalId ? draft.map(r => r.id === modalId ? rule : r) : [...draft, rule];
+      if (modalId) draft = draft.map(r => r.id === modalId ? rule : r);
+      else if (rule.kind === 'process') draft = [rule, ...draft];
+      else draft = [...draft, rule];
       modal.close();
       return;
     }
@@ -262,7 +298,9 @@
         <div class="title-actions">
           {#if page === 'servers'}<button disabled={!data.subscriptions.length || !!busy || data.testing || !!refreshProgress} onclick={refreshAndCheck}><Icon name="refresh" size={16}/>{refreshProgress || 'Обновить и проверить'}</button>{/if}
           {#if page === 'subscriptions'}<button class="primary" disabled={!!busy} onclick={() => open('subscription')}><Icon name="plus" size={16}/>Добавить</button>{/if}
-          {#if page === 'rules'}<button class="primary" disabled={!!busy} onclick={() => open('rule')}><Icon name="plus" size={16}/>Добавить</button>{/if}
+          {#if page === 'rules'}
+            <button class="primary" disabled={!!busy} onclick={() => open('rule')}><Icon name="plus" size={16}/>Добавить правило</button>
+          {/if}
           {#if page === 'logs'}<button onclick={() => perform('logs', async () => { logs = await invoke('get_logs'); })}><Icon name="refresh" size={16}/>Обновить</button>{/if}
         </div>
       </div>
@@ -296,7 +334,21 @@
         <div class="subscription-list">{#each data.subscriptions as sub}<div class="subscription-row"><div><strong>{sub.name}</strong><div class="metadata">{sub.count} серверов <span>·</span> {date(sub.updated_at)}</div>{#if sub.import.skipped}<details class="import-details"><summary>Пропущено: {sub.import.skipped}</summary>{#each Object.entries(sub.import.reasons) as [reason, count]}<div>{reason}: {count}</div>{/each}</details>{/if}</div><div class="row-actions"><button class="icon-button" title="Обновить" aria-label={`Обновить ${sub.name}`} disabled={!!busy || !!refreshProgress} onclick={() => update(sub.id)}><Icon name="refresh"/></button><button class="icon-button" title="Переименовать" aria-label={`Переименовать ${sub.name}`} disabled={!!busy} onclick={() => open('rename', sub.id, sub.name)}><Icon name="edit"/></button><button class="icon-button danger" title="Удалить" aria-label={`Удалить ${sub.name}`} disabled={!!busy || !!refreshProgress} onclick={() => open('delete-subscription', sub.id, sub.name)}><Icon name="trash"/></button></div></div>{/each}</div>
       {:else if page === 'rules'}
         <div class="mode-row"><span>По умолчанию</span><select aria-label="Маршрутизация по умолчанию" bind:value={mode} disabled={!!busy}><option value="all">Через VPN</option><option value="selected">Напрямую</option></select></div>
-        <div class="rule-list">{#each draft as rule, i}<div class="rule-row"><span class="rule-index">{i + 1}</span><div class="rule-main"><span class="rule-value">{rule.value}</span><small>{rule.kind === 'domain' ? 'Домен' : rule.kind === 'ip' ? 'IP / подсеть' : 'Приложение'}</small></div><span class="rule-action" class:blocked={rule.action === 'block'}>{rule.action === 'direct' ? 'Напрямую' : rule.action === 'proxy' ? 'VPN' : 'Блокировать'}</span><div class="row-actions"><button class="icon-button" aria-label="Выше" disabled={i === 0 || !!busy} onclick={() => moveRule(i, -1)}><Icon name="up" size={15}/></button><button class="icon-button" aria-label="Ниже" disabled={i === draft.length - 1 || !!busy} onclick={() => moveRule(i, 1)}><Icon name="down" size={15}/></button><button class="icon-button" aria-label="Изменить правило" disabled={!!busy} onclick={() => open('rule', rule.id)}><Icon name="edit" size={15}/></button><button class="icon-button danger" aria-label="Удалить правило" disabled={!!busy} onclick={() => changeRules(draft.filter(r => r.id !== rule.id))}><Icon name="trash" size={15}/></button></div></div>{/each}</div>
+        <div class="rule-list">{#each draft as rule, i}<div class="rule-row"><span class="rule-index" title="Первое совпадение определяет маршрут">{i + 1}</span>
+          {#if rule.kind === 'process'}
+            <div class="rule-main"><span class="rule-value" title={rule.value}>{appName(rule.value)}</span></div>
+            <select aria-label={'Маршрут для ' + rule.value} value={rule.action} disabled={!!busy}
+              onchange={event => {
+                const action = event.currentTarget.value;
+                changeRules(draft.map(r => r.id === rule.id ? { ...r, action } : r));
+              }}>
+              <option value="proxy">Через VPN</option><option value="direct">Напрямую</option><option value="block">Блокировать</option>
+            </select>
+          {:else}
+            <div class="rule-main"><span class="rule-value" title={rule.value}>{rule.value}</span></div>
+            <span class="rule-action" class:blocked={rule.action === 'block'}>{rule.action === 'direct' ? 'Напрямую' : rule.action === 'proxy' ? 'Через VPN' : 'Блокировать'}</span>
+          {/if}
+          <div class="row-actions"><button class="icon-button" aria-label="Выше" disabled={i === 0 || !!busy} onclick={() => moveRule(i, -1)}><Icon name="up" size={15}/></button><button class="icon-button" aria-label="Ниже" disabled={i === draft.length - 1 || !!busy} onclick={() => moveRule(i, 1)}><Icon name="down" size={15}/></button><button class="icon-button" aria-label="Изменить правило" disabled={!!busy} onclick={() => open('rule', rule.id)}><Icon name="edit" size={15}/></button><button class="icon-button danger" aria-label="Удалить правило" disabled={!!busy} onclick={() => changeRules(draft.filter(r => r.id !== rule.id))}><Icon name="trash" size={15}/></button></div></div>{/each}</div>
       {:else if page === 'settings'}
         <form id="settings" class="settings" onsubmit={event => { event.preventDefault(); void saveChanges(); }}>
           <label class="setting-row"><span>Обновлять подписки и проверять серверы через VPN</span><input type="checkbox" class="switch" bind:checked={settings.checks_via_vpn} onchange={() => settingsDirty = true}/></label>
@@ -311,13 +363,13 @@
       {/if}
       {#if (page === 'rules' && dirty) || (page === 'settings' && settingsDirty)}
         <div class="save-bar">
-          {#if active && (page === 'rules' || settings.checks_via_vpn !== data.settings.checks_via_vpn)}<span>После сохранения VPN переподключится. Связь ненадолго прервётся.</span>{/if}
+          {#if active && (page === 'rules' || settings.checks_via_vpn !== data.settings.checks_via_vpn)}<span>После сохранения VPN переподключится.</span>{/if}
           <button disabled={!!busy} onclick={() => { if (page === 'rules') { draft = data.rules; mode = data.settings.route_mode; } else { settings = { ...data.settings }; settingsDirty = false; } }}>Отмена</button>
           {#if page === 'settings'}<button class="primary" form="settings" disabled={!!busy}>Сохранить</button>
           {:else}<button class="primary" disabled={!!busy} onclick={saveChanges}>Сохранить</button>{/if}
         </div>
       {:else if active && data.pending}
-        <div class="save-bar"><span>Чтобы применить изменения, VPN переподключится.</span><button class="primary" disabled={!!busy} onclick={() => connect(true)}>Применить</button></div>
+        <div class="save-bar"><span>VPN переподключится.</span><button class="primary" disabled={!!busy} onclick={() => connect(true)}>Применить</button></div>
       {/if}
     </div>
   </main>
@@ -328,16 +380,47 @@
     {#if modalKind === 'subscription' || modalKind === 'rename'}<label>Название<input bind:value={modalName} maxlength="120" required autofocus/></label>{/if}
     {#if modalKind === 'subscription'}<label>URL<input type="url" bind:value={modalUrl} required autocomplete="off" spellcheck="false"/></label>{/if}
     {#if modalKind === 'delete-subscription'}<p class="delete-name">{modalName}</p>{/if}
-    {#if modalKind === 'rule'}<label>Тип<select bind:value={ruleKind}><option value="domain">Домен</option><option value="ip">IP / подсеть</option><option value="process">Приложение</option></select></label>
+    {#if modalKind === 'rule'}
+      <div class="rule-types" role="group" aria-label="Тип правила">
+        {#each [['domain', 'Домен'], ['ip', 'IP / подсеть'], ['process', 'Приложение']] as [kind, label]}
+          <button type="button" aria-pressed={ruleKind === kind} onclick={() => { ruleKind = kind; ruleError = ''; }}>{label}</button>
+        {/each}
+      </div>
       {#if ruleKind === 'domain' && !modalId}
-        <label>Домены или ссылки, по одному на строку
-          <textarea bind:value={domainInput} oninput={() => ruleError = ''} rows="6" required autocomplete="off" spellcheck="false" placeholder={'example.com\nhttps://news.example.org/article'}></textarea>
+        <label>Домены или ссылки
+          <textarea bind:value={domainInput} oninput={() => ruleError = ''} rows="5" required autocomplete="off" spellcheck="false" placeholder={'example.com\nhttps://news.example.org/article'}></textarea>
         </label>
+      {:else if ruleKind === 'process'}
+        <div class="app-source">
+          <label for={pickFile ? 'app-path' : 'running-apps'}>{pickFile ? 'Файл .exe' : 'Открытые приложения'}</label>
+          <button type="button" onclick={() => { pickFile = !pickFile; ruleError = ''; }}>
+            {pickFile ? 'Выбрать из списка' : 'Указать файл'}
+          </button>
+        </div>
+        {#if pickFile}
+          <div class="app-picker">
+            <input id="app-path" bind:value={appPath} title={appPath} oninput={() => ruleError = ''} required autocomplete="off" spellcheck="false" placeholder="Путь к .exe"/>
+            <button type="button" onclick={chooseApplication}>Обзор…</button>
+          </div>
+        {:else}
+          <div class="app-picker">
+            <select id="running-apps" required disabled={loadingApps || !runningApps.length} title={appPath}
+              value={selectedApp?.path ?? ''}
+              onchange={event => { appPath = event.currentTarget.value; ruleError = ''; }}>
+              <option value="" disabled>{loadingApps ? 'Загрузка…' : runningApps.length ? 'Выберите приложение' : 'Нет открытых приложений'}</option>
+              {#each runningApps as app}
+                <option value={app.path} title={app.path}>{app.name}{runningApps.some(other => other.name === app.name && other.path !== app.path) ? ' · ' + app.path : ''}</option>
+              {/each}
+            </select>
+            <button type="button" disabled={loadingApps} aria-label="Обновить список" title="Обновить список" onclick={loadApplications}><Icon name="refresh" size={16}/></button>
+          </div>
+          {#if appsError}<p role="alert">{appsError}</p>{/if}
+        {/if}
       {:else}
-        <label>{ruleKind === 'process' ? 'Путь к .exe' : ruleKind === 'domain' ? 'Домен' : 'IP / подсеть'}<input bind:value={modalValue} placeholder={ruleKind === 'domain' ? 'Домен или ссылка' : ''} oninput={() => ruleError = ''} onblur={() => { if (ruleKind === 'domain') modalValue = domain(modalValue) || modalValue; }} required autocomplete="off" spellcheck="false"/></label>
+        <label>{ruleKind === 'domain' ? 'Домен' : 'IP / подсеть'}<input bind:value={modalValue} placeholder={ruleKind === 'domain' ? 'Домен или ссылка' : ''} oninput={() => ruleError = ''} onblur={() => { if (ruleKind === 'domain') modalValue = domain(modalValue) || modalValue; }} required autocomplete="off" spellcheck="false"/></label>
       {/if}
       <label>Действие<select bind:value={ruleAction}><option value="direct">Напрямую</option><option value="proxy">Через VPN</option><option value="block">Блокировать</option></select></label>{/if}
     {#if ruleError}<p role="alert">{ruleError}</p>{/if}
-    <div class="dialog-footer"><button type="button" disabled={!!busy} onclick={() => modal.close()}>Отмена</button><button class:destructive={modalKind === 'delete-subscription'} class="primary" type="submit" disabled={!!busy}>{busy === 'modal' ? 'Сохранение…' : modalKind === 'delete-subscription' ? 'Удалить' : modalKind === 'rule' ? 'Готово' : 'Сохранить'}</button></div>
+    <div class="dialog-footer"><button type="button" disabled={!!busy} onclick={() => modal.close()}>Отмена</button><button class:destructive={modalKind === 'delete-subscription'} class="primary" type="submit" disabled={!!busy || missingApp}>{busy === 'modal' ? 'Сохранение…' : modalKind === 'delete-subscription' ? 'Удалить' : modalKind === 'rule' ? 'Готово' : 'Сохранить'}</button></div>
   </form>
 </dialog>

@@ -54,3 +54,17 @@ tr.actions td{padding:4px 10px 12px}
 dialog [role=alert]{color:#ffacac}
 dialog textarea{font:inherit;line-height:1.5;resize:vertical;min-height:70px;border:1px solid #2c3754;border-radius:7px;background:#10172b;color:#eef3ff;padding:9px 11px}
 dialog textarea:focus-visible{outline:2px solid #7dcdb0;outline-offset:3px}
+.app-picker{display:flex;align-items:center;gap:8px;margin-top:9px}
+.app-picker input,.app-picker select{flex:1;min-width:0}
+.rule-types{display:flex;gap:3px;padding:3px;background:#10172b;border-radius:8px}
+.rule-types button{flex:1;background:transparent;border:0;color:#a9b0bd;padding:0 6px;font-size:12px}
+.rule-types button[aria-pressed=true]{background:#243054;color:#eef3ff}
+.app-source{display:flex;align-items:center;justify-content:space-between;margin-top:16px}
+.app-source label{margin:0}
+.app-source button{height:22px;font-size:12px;border:0;background:transparent;color:#9fb0d5;padding:0 4px}
+.app-picker button{height:39px}
+.rule-list .rule-row{padding:7px 0;gap:10px;min-height:48px}
+.rule-index{width:28px;font-variant-numeric:tabular-nums}
+.rule-row select,.rule-row .rule-action{width:136px;font-size:12px}
+.rule-row select{height:32px}
+.rule-row .rule-action{padding-left:12px}

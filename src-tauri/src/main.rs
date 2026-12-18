@@ -95,6 +95,42 @@ async fn edit_subscription(state: tauri::State<'_, AppState>, id: String, name: 
     state.commit(next).await
 }
 #[tauri::command]
+async fn running_applications() -> Result<Vec<RunningApplication>, String> {
+    let script = r#"
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $session = (Get-Process -Id $PID).SessionId
+        $apps = @(Get-Process -ErrorAction Stop | Where-Object {
+            $_.SessionId -eq $session -and $_.MainWindowHandle -ne 0 -and $_.Path -like '*.exe'
+        } | Sort-Object Path -Unique | ForEach-Object {
+            $name = $_.Product
+            if (!$name) { $name = $_.ProcessName }
+            [PSCustomObject]@{ name = $name; path = $_.Path }
+        } | Sort-Object name)
+        ConvertTo-Json -InputObject $apps -Compress
+    "#;
+    let mut command = engine::command(std::path::Path::new("powershell.exe"));
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdout(std::process::Stdio::piped());
+    let error = "Не удалось получить список приложений";
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output()).await
+        .map_err(|_| error)?.map_err(|_| error)?;
+    if !output.status.success() { return Err(error.into()); }
+    serde_json::from_slice(&output.stdout).map_err(|_| error.into())
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RunningApplication { name: String, path: String }
+
+#[tauri::command]
+async fn choose_application(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("Выберите приложение")
+        .add_filter("Приложения", &["exe"])
+        .pick_file().await;
+    file.map(|file| file.path().to_str().map(str::to_owned)
+        .ok_or_else(|| "Не удалось прочитать путь к приложению".to_string())).transpose()
+}
+#[tauri::command]
 fn check_rule(rule: Rule) -> Result<(), String> { validate_rule(&rule) }
 #[tauri::command]
 async fn save_rules(state: tauri::State<'_, AppState>, rules: Vec<Rule>, mode: String) -> Result<(), String> {
@@ -244,7 +280,7 @@ async fn test_servers(app: tauri::AppHandle, ids: Vec<String>, speed: bool) -> R
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, check_rule, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
+        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, running_applications, choose_application, check_rule, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
         .on_window_event(|window, event| { if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); } })
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
