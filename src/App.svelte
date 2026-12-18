@@ -21,6 +21,7 @@
   let settings = { ...defaults }, logs: [number, string][] = [];
   let draft: Rule[] = [], mode = 'all', ruleError = '';
   $: dirty = mode !== data.settings.route_mode || JSON.stringify(draft) !== JSON.stringify(data.rules);
+  let domainInput = '';
   let modal: HTMLDialogElement, modalKind = '', modalId = '', modalName = '', modalUrl = '', modalValue = '', ruleKind = 'domain', ruleAction = 'direct';
   const pages = [{ id: 'servers', name: 'Серверы' }, { id: 'subscriptions', name: 'Подписки' }, { id: 'rules', name: 'Правила' }, { id: 'settings', name: 'Настройки' }, { id: 'logs', name: 'Журнал' }];
   const phases: Record<string, string> = { disconnected: 'Отключено', disconnecting: 'Отключение', connecting: 'Подключение', connected: 'Подключено', reconnecting: 'Переподключение', error: 'Ошибка' };
@@ -71,14 +72,50 @@
     else { sortBy = by; sortDirection = by === 'latency' ? 'asc' : 'desc'; }
   }
   function open(kind: string, id = '', name = '', value = '') {
-    ruleError = ''; modalKind = kind; modalId = id; modalName = name; modalUrl = ''; modalValue = value;
+    domainInput = ''; ruleError = ''; modalKind = kind; modalId = id; modalName = name; modalUrl = ''; modalValue = value;
     ruleKind = 'domain'; ruleAction = 'direct';
     if (kind === 'rule' && id) { const r = draft.find(r => r.id === id)!; ruleKind = r.kind; ruleAction = r.action; modalValue = r.value; }
     modal.showModal();
   }
+  function addDomains() {
+    const actions = new Map<string, string>();
+    for (const rule of draft) {
+      if (rule.kind !== 'domain') continue;
+      const key = domain(rule.value).replace(/^\*\./, '');
+      if (!actions.has(key)) actions.set(key, rule.action);
+    }
+    const additions: Rule[] = [];
+    let duplicates = 0;
+    for (const [index, line] of domainInput.split(/\r?\n/).entries()) {
+      const input = line.trim();
+      if (!input) continue;
+      const value = domain(input).replace(/^\*\./, '');
+      if (!value || /\s/.test(input) || /^(?!https?:)[a-z][a-z0-9+.-]*:\/\//i.test(input)
+        || value.length > 253 || value.split('.').some(label => !/^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label))) {
+        throw 'Строка ' + (index + 1) + '. Проверьте домен или ссылку.';
+      }
+      if (actions.has(value)) {
+        if (actions.get(value) !== ruleAction) throw 'Строка ' + (index + 1) + '. Для ' + value + ' уже задано другое действие.';
+        duplicates++;
+        continue;
+      }
+      actions.set(value, ruleAction);
+      additions.push({ id: crypto.randomUUID(), kind: 'domain', value, action: ruleAction });
+    }
+    if (!additions.length) throw duplicates ? 'Все домены уже добавлены.' : 'Введите домен или ссылку.';
+    if (draft.length + additions.length > 2000) throw 'Можно сохранить до 2000 правил.';
+    draft = [...draft, ...additions];
+    message('Добавлено доменов: ' + additions.length + (duplicates ? ' · Пропущено повторов: ' + duplicates : ''));
+  }
   async function submitModal(event: SubmitEvent) {
     event.preventDefault();
     if (modalKind === 'rule') {
+      if (!modalId && ruleKind === 'domain') {
+        try { addDomains(); }
+        catch (error) { ruleError = String(error); return; }
+        modal.close();
+        return;
+      }
       const rule = { id: modalId || crypto.randomUUID(), kind: ruleKind, value: ruleKind === 'domain' ? domain(modalValue) : modalValue.trim(), action: ruleAction };
       try { await invoke('check_rule', { rule }); }
       catch (error) { ruleError = String(error); return; }
@@ -291,7 +328,15 @@
     {#if modalKind === 'subscription' || modalKind === 'rename'}<label>Название<input bind:value={modalName} maxlength="120" required autofocus/></label>{/if}
     {#if modalKind === 'subscription'}<label>URL<input type="url" bind:value={modalUrl} required autocomplete="off" spellcheck="false"/></label>{/if}
     {#if modalKind === 'delete-subscription'}<p class="delete-name">{modalName}</p>{/if}
-    {#if modalKind === 'rule'}<label>Тип<select bind:value={ruleKind}><option value="domain">Домен</option><option value="ip">IP / подсеть</option><option value="process">Приложение</option></select></label><label>{ruleKind === 'process' ? 'Путь к .exe' : ruleKind === 'domain' ? 'Домен' : 'IP / подсеть'}<input bind:value={modalValue} placeholder={ruleKind === 'domain' ? 'Домен или ссылка' : ''} oninput={() => ruleError = ''} onblur={() => { if (ruleKind === 'domain') modalValue = domain(modalValue) || modalValue; }} required autocomplete="off" spellcheck="false"/></label><label>Действие<select bind:value={ruleAction}><option value="direct">Напрямую</option><option value="proxy">Через VPN</option><option value="block">Блокировать</option></select></label>{/if}
+    {#if modalKind === 'rule'}<label>Тип<select bind:value={ruleKind}><option value="domain">Домен</option><option value="ip">IP / подсеть</option><option value="process">Приложение</option></select></label>
+      {#if ruleKind === 'domain' && !modalId}
+        <label>Домены или ссылки, по одному на строку
+          <textarea bind:value={domainInput} oninput={() => ruleError = ''} rows="6" required autocomplete="off" spellcheck="false" placeholder={'example.com\nhttps://news.example.org/article'}></textarea>
+        </label>
+      {:else}
+        <label>{ruleKind === 'process' ? 'Путь к .exe' : ruleKind === 'domain' ? 'Домен' : 'IP / подсеть'}<input bind:value={modalValue} placeholder={ruleKind === 'domain' ? 'Домен или ссылка' : ''} oninput={() => ruleError = ''} onblur={() => { if (ruleKind === 'domain') modalValue = domain(modalValue) || modalValue; }} required autocomplete="off" spellcheck="false"/></label>
+      {/if}
+      <label>Действие<select bind:value={ruleAction}><option value="direct">Напрямую</option><option value="proxy">Через VPN</option><option value="block">Блокировать</option></select></label>{/if}
     {#if ruleError}<p role="alert">{ruleError}</p>{/if}
     <div class="dialog-footer"><button type="button" disabled={!!busy} onclick={() => modal.close()}>Отмена</button><button class:destructive={modalKind === 'delete-subscription'} class="primary" type="submit" disabled={!!busy}>{busy === 'modal' ? 'Сохранение…' : modalKind === 'delete-subscription' ? 'Удалить' : modalKind === 'rule' ? 'Готово' : 'Сохранить'}</button></div>
   </form>
