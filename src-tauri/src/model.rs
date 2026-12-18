@@ -27,11 +27,11 @@ pub struct Rule { pub id: String, pub kind: String, pub value: String, pub actio
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub checks_via_vpn: bool, pub auto_connect: bool, pub auto_start: bool, pub selected: String,
+    pub dns_ipv4_only: bool, pub checks_via_vpn: bool, pub auto_connect: bool, pub auto_start: bool, pub selected: String,
     pub route_mode: String, pub refresh_hours: u64,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { checks_via_vpn: false, auto_connect: false, auto_start: false, selected: "auto".into(), route_mode: "all".into(), refresh_hours: 12 } }
+    fn default() -> Self { Self { dns_ipv4_only: false, checks_via_vpn: false, auto_connect: false, auto_start: false, selected: "auto".into(), route_mode: "all".into(), refresh_hours: 12 } }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

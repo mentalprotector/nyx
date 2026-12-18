@@ -150,7 +150,8 @@ async fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) ->
     if changed_start { platform::autostart(settings.auto_start)?; }
     let previous = next.settings.auto_start;
     let reconnect = settings.selected != next.settings.selected || settings.route_mode != next.settings.route_mode
-        || settings.checks_via_vpn != next.settings.checks_via_vpn;
+        || settings.checks_via_vpn != next.settings.checks_via_vpn
+        || settings.dns_ipv4_only != next.settings.dns_ipv4_only;
     next.settings = settings;
     if let Err(error) = store::save(&state.path, &next) { if changed_start { let _ = platform::autostart(previous); } return Err(error); }
     *state.data.lock().await = next;
@@ -286,9 +287,13 @@ fn main() {
             let dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let path = dir.join("settings.dat");
-            let (data, error) = match store::load(&path) { Ok(data) => (data, None), Err(e) => (Data::default(), Some(e)) };
+            let (mut data, error) = match store::load(&path) { Ok(data) => (data, None), Err(e) => (Data::default(), Some(e)) };
             // Never replace an unreadable settings file with an empty configuration.
             if let Some(error) = error { return Err(std::io::Error::other(error).into()); }
+            if !data.settings.dns_ipv4_only && std::env::args_os().any(|arg| arg == "--dns-ipv4-only") {
+                data.settings.dns_ipv4_only = true;
+                store::save(&path, &data).map_err(std::io::Error::other)?;
+            }
             let res = resources(app.handle()).map_err(std::io::Error::other)?;
             let auto_connect = data.settings.auto_connect || std::env::args_os().any(|arg| arg == "--connect");
             app.manage(AppState { data: Mutex::new(data), path, resources: res, logs: Mutex::new(vec![]), pending: AtomicBool::new(false), operation: Mutex::new(()), status_changed: tokio::sync::Notify::new(), testing: AtomicBool::new(false), quitting: AtomicBool::new(false) });

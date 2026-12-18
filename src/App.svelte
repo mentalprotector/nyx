@@ -5,14 +5,14 @@
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import NightSky from './NightSky.svelte';
   import Icon from './Icon.svelte';
-  type Settings = { checks_via_vpn: boolean; auto_connect: boolean; auto_start: boolean; selected: string; route_mode: string; refresh_hours: number };
+  type Settings = { dns_ipv4_only: boolean; checks_via_vpn: boolean; auto_connect: boolean; auto_start: boolean; selected: string; route_mode: string; refresh_hours: number };
   type Server = { id: string; subscription_id: string; name: string; protocol: string; latency_ms: number | null; speed_mbps: number | null; available: boolean | null; last_error: string | null };
   type ImportReport = { added: number; skipped: number; reasons: Record<string, number> };
   type Subscription = { id: string; name: string; count: number; updated_at: number; import: ImportReport };
   type Rule = { id: string; kind: string; value: string; action: string };
   type Snapshot = { subscriptions: Subscription[]; servers: Server[]; rules: Rule[]; settings: Settings; pending: boolean; testing: boolean };
   type Status = { phase: string; server: string | null; error: string | null; service_ready: boolean; retry_in: number; version: string };
-  const defaults: Settings = { checks_via_vpn: false, auto_start: false, auto_connect: false, selected: 'auto', route_mode: 'all', refresh_hours: 12 };
+  const defaults: Settings = { dns_ipv4_only: false, checks_via_vpn: false, auto_start: false, auto_connect: false, selected: 'auto', route_mode: 'all', refresh_hours: 12 };
   let data: Snapshot = { subscriptions: [], servers: [], rules: [], settings: defaults, pending: false, testing: false };
   let status: Status = { phase: 'disconnected', server: null, error: null, service_ready: false, retry_in: 0, version: '' };
   let appVersion = '', refreshProgress = '';
@@ -20,6 +20,8 @@
   let sortBy: 'latency' | 'speed' | '' = '', sortDirection: 'asc' | 'desc' = 'asc';
   let settings = { ...defaults }, logs: [number, string][] = [];
   let draft: Rule[] = [], mode = 'all', ruleError = '';
+  $: connectionSettingsChanged = settings.checks_via_vpn !== data.settings.checks_via_vpn
+    || settings.dns_ipv4_only !== data.settings.dns_ipv4_only;
   $: dirty = mode !== data.settings.route_mode || JSON.stringify(draft) !== JSON.stringify(data.rules);
   let domainInput = '', appPath = '', pickFile = false;
   let runningApps: { name: string; path: string }[] = [];
@@ -209,7 +211,7 @@
   }
   async function saveChanges() {
     const routing = page === 'rules';
-    const reconnect = active && (routing || settings.checks_via_vpn !== data.settings.checks_via_vpn);
+    const reconnect = active && (routing || connectionSettingsChanged);
     const saved = await perform('save', async () => {
       if (routing) await invoke('save_rules', { rules: draft, mode });
       else {
@@ -352,6 +354,7 @@
       {:else if page === 'settings'}
         <form id="settings" class="settings" onsubmit={event => { event.preventDefault(); void saveChanges(); }}>
           <label class="setting-row"><span>Обновлять подписки и проверять серверы через VPN</span><input type="checkbox" class="switch" bind:checked={settings.checks_via_vpn} onchange={() => settingsDirty = true}/></label>
+          <label class="setting-row"><span>Только IPv4 в ответах DNS</span><input type="checkbox" class="switch" bind:checked={settings.dns_ipv4_only} onchange={() => settingsDirty = true}/></label>
           <label class="setting-row"><span>Запускать с Windows</span><input type="checkbox" class="switch" bind:checked={settings.auto_start} onchange={() => settingsDirty = true}/></label>
           <label class="setting-row"><span>Подключаться при запуске</span><input type="checkbox" class="switch" bind:checked={settings.auto_connect} onchange={() => settingsDirty = true}/></label>
           <label class="setting-row"><span>Обновление подписок, ч</span><input type="number" min="1" max="168" required bind:value={settings.refresh_hours} oninput={() => settingsDirty = true}/></label>
@@ -363,7 +366,7 @@
       {/if}
       {#if (page === 'rules' && dirty) || (page === 'settings' && settingsDirty)}
         <div class="save-bar">
-          {#if active && (page === 'rules' || settings.checks_via_vpn !== data.settings.checks_via_vpn)}<span>После сохранения VPN переподключится.</span>{/if}
+          {#if active && (page === 'rules' || connectionSettingsChanged)}<span>После сохранения VPN переподключится.</span>{/if}
           <button disabled={!!busy} onclick={() => { if (page === 'rules') { draft = data.rules; mode = data.settings.route_mode; } else { settings = { ...data.settings }; settingsDirty = false; } }}>Отмена</button>
           {#if page === 'settings'}<button class="primary" form="settings" disabled={!!busy}>Сохранить</button>
           {:else}<button class="primary" disabled={!!busy} onclick={saveChanges}>Сохранить</button>{/if}
