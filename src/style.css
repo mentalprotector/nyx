@@ -68,3 +68,9 @@ dialog textarea:focus-visible{outline:2px solid #7dcdb0;outline-offset:3px}
 .rule-row select,.rule-row .rule-action{width:136px;font-size:12px}
 .rule-row select{height:32px}
 .rule-row .rule-action{padding-left:12px}
+.page-analysis{margin-top:10px;font-size:12px;color:#a9b0bd;line-height:1.45}
+.analysis-actions{display:flex;gap:8px}
+.page-analysis p{margin:8px 0;font:inherit;color:inherit}
+.analysis-list{max-height:150px;overflow:auto}
+.page-analysis label{flex-direction:row;align-items:center;margin:0;padding:5px 0;overflow-wrap:anywhere;color:#eef3ff}
+.page-analysis input[type=checkbox]{width:16px;height:16px;flex:none;margin:0;accent-color:#7dcdb0}

@@ -119,6 +119,40 @@ async fn running_applications() -> Result<Vec<RunningApplication>, String> {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RunningApplication { name: String, path: String }
+#[tauri::command]
+async fn page_html(address: String) -> Result<(String, String), String> {
+    let allowed = |url: &url::Url| {
+        matches!(url.scheme(), "http" | "https") && url.username().is_empty()
+            && url.password().is_none() && url.domain().is_some_and(|host| host.contains('.'))
+    };
+    let url = url::Url::parse(&address).map_err(|_| "Проверьте ссылку.")?;
+    if !allowed(&url) { return Err("Введите домен или HTTP(S)-ссылку без логина и пароля.".into()); }
+    let error = "Не удалось загрузить страницу. Попробуйте импорт HAR.";
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || !allowed(attempt.url()) {
+                attempt.stop()
+            } else { attempt.follow() }
+        }))
+        .build().map_err(|_| error)?;
+    let mut response = client.get(url).header("Accept", "text/html").send().await.map_err(|_| error)?;
+    if !response.status().is_success() {
+        return Err(format!("Страница вернула HTTP {}. Попробуйте импорт HAR.", response.status()));
+    }
+    if !response.headers().get("content-type").and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html") || v.starts_with("application/xhtml+xml")) {
+        return Err("Ссылка ведёт не на HTML-страницу.".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| error)? {
+        if body.len() + chunk.len() > 2 * 1024 * 1024 {
+            return Err("HTML больше 2 МБ. Используйте HAR.".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((response.url().to_string(), String::from_utf8_lossy(&body).into_owned()))
+}
 
 #[tauri::command]
 async fn choose_application(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
@@ -281,7 +315,7 @@ async fn test_servers(app: tauri::AppHandle, ids: Vec<String>, speed: bool) -> R
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, running_applications, choose_application, check_rule, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
+        .invoke_handler(tauri::generate_handler![snapshot, add_subscription, update_subscription, edit_subscription, running_applications, choose_application, page_html, check_rule, save_rules, save_settings, set_connection, install_service, get_logs, test_servers])
         .on_window_event(|window, event| { if let tauri::WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = window.hide(); } })
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;

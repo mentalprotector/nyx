@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { pageDomains } from './pageDomains';
   import NightSky from './NightSky.svelte';
   import Icon from './Icon.svelte';
   type Settings = { dns_ipv4_only: boolean; checks_via_vpn: boolean; auto_connect: boolean; auto_start: boolean; selected: string; route_mode: string; refresh_hours: number };
@@ -77,6 +78,7 @@
     else { sortBy = by; sortDirection = by === 'latency' ? 'asc' : 'desc'; }
   }
   function open(kind: string, id = '', name = '', value = '') {
+    resetAnalysis();
     domainInput = ''; ruleError = ''; modalKind = kind; modalId = id; modalName = name; modalUrl = ''; modalValue = value;
     ruleKind = 'domain'; ruleAction = 'direct';
     if (kind === 'rule' && id) { const r = draft.find(r => r.id === id)!; ruleKind = r.kind; ruleAction = r.action; modalValue = r.value; }
@@ -104,6 +106,34 @@
       if (file) appPath = file;
     } catch (error) { ruleError = String(error); }
   }
+  let analysisId = 0, analyzing = false, analysisNote = '';
+  let suggestions: string[] = [], selectedDomains: string[] = [];
+  let harInput: HTMLInputElement;
+
+  function resetAnalysis() {
+    analysisId++;
+    analyzing = false;
+    analysisNote = ruleError = '';
+    suggestions = [];
+    selectedDomains = [];
+  }
+  async function analyze(file?: File) {
+    resetAnalysis();
+    const id = analysisId;
+    analyzing = true;
+    try {
+      const existing = draft.filter(rule => rule.kind === 'domain').map(rule => domain(rule.value).replace(/^\*\./, ''));
+      const { domains, skipped } = await pageDomains(domainInput, existing, file);
+      if (id !== analysisId) return;
+      suggestions = domains;
+      analysisNote = (domains.length ? 'Новых доменов: ' + domains.length : 'Новых доменов нет.')
+        + (skipped ? ' Исключено фильтром: ' + skipped : '');
+    } catch (error) {
+      if (id === analysisId) ruleError = String(error);
+    } finally {
+      if (id === analysisId) analyzing = false;
+    }
+  }
   function addDomains() {
     const actions = new Map<string, string>();
     for (const rule of draft) {
@@ -113,7 +143,8 @@
     }
     const additions: Rule[] = [];
     let duplicates = 0;
-    for (const [index, line] of domainInput.split(/\r?\n/).entries()) {
+    const lines = ruleAction === 'direct' ? [domainInput, ...selectedDomains].join('\n') : domainInput;
+    for (const [index, line] of lines.split(/\r?\n/).entries()) {
       const input = line.trim();
       if (!input) continue;
       const value = domain(input).replace(/^\*\./, '');
@@ -386,13 +417,40 @@
     {#if modalKind === 'rule'}
       <div class="rule-types" role="group" aria-label="Тип правила">
         {#each [['domain', 'Домен'], ['ip', 'IP / подсеть'], ['process', 'Приложение']] as [kind, label]}
-          <button type="button" aria-pressed={ruleKind === kind} onclick={() => { ruleKind = kind; ruleError = ''; }}>{label}</button>
+          <button type="button" aria-pressed={ruleKind === kind} onclick={() => { ruleKind = kind; resetAnalysis(); }}>{label}</button>
         {/each}
       </div>
       {#if ruleKind === 'domain' && !modalId}
         <label>Домены или ссылки
-          <textarea bind:value={domainInput} oninput={() => ruleError = ''} rows="5" required autocomplete="off" spellcheck="false" placeholder={'example.com\nhttps://news.example.org/article'}></textarea>
+          <textarea bind:value={domainInput} oninput={resetAnalysis} rows="5" required autocomplete="off" spellcheck="false" placeholder={'example.com\nhttps://news.example.org/article'}></textarea>
         </label>
+        {#if ruleAction === 'direct' && domainInput.trim() && !/\s/.test(domainInput.trim())}
+          <div class="page-analysis">
+            <div class="analysis-actions">
+              <button type="button" disabled={analyzing} onclick={() => analyze()}>{analyzing ? 'Анализ…' : 'Анализ страницы'}</button>
+              <button type="button" disabled={analyzing} onclick={() => harInput.click()}>Открыть HAR</button>
+              <input hidden type="file" accept=".har,.json" bind:this={harInput} onchange={() => {
+                const file = harInput.files?.[0];
+                harInput.value = '';
+                if (file) void analyze(file);
+              }}/>
+            </div>
+            <p>Анализ загрузит HTML без входа и запуска скриптов. Для запросов JavaScript откройте HAR одной страницы из вкладки «Сеть» браузера.</p>
+            {#if analysisNote}
+              <p role="status">{analysisNote}</p>
+              {#if suggestions.length}
+                <p>Выбранные домены и их поддомены пойдут напрямую для всех сайтов. Фильтр исключает часть счётчиков и сервисов проверки IP, но может пропустить проверки VPN.</p>
+                <label><input type="checkbox" checked={selectedDomains.length === suggestions.length}
+                  onchange={event => selectedDomains = event.currentTarget.checked ? [...suggestions] : []}/>Выбрать все ({selectedDomains.length})</label>
+                <div class="analysis-list">
+                  {#each suggestions as host}
+                    <label><input type="checkbox" value={host} bind:group={selectedDomains}/>{host}</label>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
       {:else if ruleKind === 'process'}
         <div class="app-source">
           <label for={pickFile ? 'app-path' : 'running-apps'}>{pickFile ? 'Файл .exe' : 'Открытые приложения'}</label>
@@ -422,7 +480,7 @@
       {:else}
         <label>{ruleKind === 'domain' ? 'Домен' : 'IP / подсеть'}<input bind:value={modalValue} placeholder={ruleKind === 'domain' ? 'Домен или ссылка' : ''} oninput={() => ruleError = ''} onblur={() => { if (ruleKind === 'domain') modalValue = domain(modalValue) || modalValue; }} required autocomplete="off" spellcheck="false"/></label>
       {/if}
-      <label>Действие<select bind:value={ruleAction}><option value="direct">Напрямую</option><option value="proxy">Через VPN</option><option value="block">Блокировать</option></select></label>{/if}
+      <label>Действие<select bind:value={ruleAction} onchange={resetAnalysis}><option value="direct">Напрямую</option><option value="proxy">Через VPN</option><option value="block">Блокировать</option></select></label>{/if}
     {#if ruleError}<p role="alert">{ruleError}</p>{/if}
     <div class="dialog-footer"><button type="button" disabled={!!busy} onclick={() => modal.close()}>Отмена</button><button class:destructive={modalKind === 'delete-subscription'} class="primary" type="submit" disabled={!!busy || missingApp}>{busy === 'modal' ? 'Сохранение…' : modalKind === 'delete-subscription' ? 'Удалить' : modalKind === 'rule' ? 'Готово' : 'Сохранить'}</button></div>
   </form>
